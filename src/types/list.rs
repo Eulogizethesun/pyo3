@@ -995,7 +995,7 @@ impl FusedIterator for BoundListIterator<'_> {}
 
 /// Used by `PyList::iter_borrowed()`.
 ///
-/// Unlike the tuple equivalent ([`crate::types::BorrowedTupleIterator`]), this iterator does
+/// Unlike the tuple equivalent ([`crate::types::iter::BorrowedTupleIterator`]), this iterator does
 /// NOT implement `FusedIterator`: a mutable list can shrink below the iterator's position
 /// (making `next()` return `None`) and then grow back, after which the per-step
 /// `min(initial_length, current_length)` clamp allows `next()` to return `Some` again.
@@ -1038,7 +1038,7 @@ impl<'a, 'py> BorrowedListIterator<'a, 'py> {
     }
 
     /// Fetches the item at `index` without incrementing its reference count, on the
-    /// limited API (and PyPy), where `PyList_GET_ITEM` is not available.
+    /// limited API, where `PyList_GET_ITEM` is not available.
     ///
     /// # Panics
     ///
@@ -1050,6 +1050,9 @@ impl<'a, 'py> BorrowedListIterator<'a, 'py> {
     #[inline]
     #[cfg(Py_LIMITED_API)]
     fn get_item(list: Borrowed<'a, 'py, PyList>, index: usize) -> Borrowed<'a, 'py, PyAny> {
+        // SAFETY: the FFI call is checked; the guard invariant keeps `index` in
+        // bounds of the current length, so a `NULL` return breaks the documented
+        // invariant rather than reading out of bounds.
         let item = unsafe { ffi::PyList_GetItem(list.as_ptr(), index as Py_ssize_t) };
         item.assume_borrowed_or_err(list.py())
             .expect("list.get failed")
