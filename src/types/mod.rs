@@ -83,7 +83,7 @@ pub use self::weakref::{PyWeakref, PyWeakrefMethods, PyWeakrefProxy, PyWeakrefRe
 pub mod iter {
     pub use super::dict::BoundDictIterator;
     pub use super::frozenset::BoundFrozenSetIterator;
-    pub use super::list::BoundListIterator;
+    pub use super::list::{BorrowedListIterator, BoundListIterator};
     pub use super::set::BoundSetIterator;
     pub use super::tuple::{BorrowedTupleIterator, BoundTupleIterator};
 }
