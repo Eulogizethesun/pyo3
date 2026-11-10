@@ -846,6 +846,10 @@ impl<'py> IntoIterator for &Bound<'py, PyDict> {
 /// takes no critical section internally; on the free-threaded build the caller
 /// must hold the innermost critical section on the dict for the duration of the
 /// iteration (see the `iter_borrowed` safety contract).
+///
+/// Unlike the owned iterator, the `count` specialization is not carried over
+/// (`count()` uses the default `O(n)` walk instead of the owned iterator's
+/// `O(1)`), and neither are the free-threaded `fold`-family specializations.
 pub struct BorrowedDictIterator<'a, 'py> {
     dict: Borrowed<'a, 'py, PyDict>,
     inner: DictIterImpl,
