@@ -81,7 +81,7 @@ pub use self::weakref::{PyWeakref, PyWeakrefMethods, PyWeakrefProxy, PyWeakrefRe
 /// the Limited API and PyPy, the underlying structures are opaque and that may not be possible.
 /// In these cases the iterators are implemented by forwarding to [`PyIterator`].
 pub mod iter {
-    pub use super::dict::BoundDictIterator;
+    pub use super::dict::{BorrowedDictIterator, BoundDictIterator};
     pub use super::frozenset::BoundFrozenSetIterator;
     pub use super::list::BoundListIterator;
     pub use super::set::BoundSetIterator;
