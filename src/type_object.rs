@@ -96,6 +96,24 @@ pub unsafe trait PyTypeInfo: Sized {
             )
         }
     }
+
+    /// Whether `type_object_raw` produces a process-global static type object
+    /// which is never deallocated for the process lifetime (e.g. the builtin
+    /// types such as `PyUnicode_Type`). This allows cast errors to hold the
+    /// type object as classinfo without taking a reference to it.
+    ///
+    /// # Safety
+    ///
+    /// This may only be overridden to `true` if the pointer returned by
+    /// `type_object_raw` is never deallocated for the process lifetime;
+    /// otherwise the borrowed classinfo held by cast errors would dangle.
+    ///
+    /// In-tree this is only set to `true` by the
+    /// `pyobject_native_type_info!` macro for the
+    /// `pyobject_native_static_type_object!` form, and is forced to `false`
+    /// on PyPy and GraalPy.
+    #[doc(hidden)]
+    const TYPE_OBJECT_IS_STATIC: bool = false;
 }
 
 /// Implemented by types which can be used as a concrete Python type inside `Py<T>` smart pointers.
