@@ -1049,13 +1049,18 @@ impl<'a, 'py> BorrowedListIterator<'a, 'py> {
     /// tuple borrowed iterator's fallback).
     #[inline]
     #[cfg(Py_LIMITED_API)]
-    fn get_item(list: Borrowed<'a, 'py, PyList>, index: usize) -> Borrowed<'a, 'py, PyAny> {
+    unsafe fn get_item(list: Borrowed<'a, 'py, PyList>, index: usize) -> Borrowed<'a, 'py, PyAny> {
         // SAFETY: the FFI call is checked; the guard invariant keeps `index` in
         // bounds of the current length, so a `NULL` return breaks the documented
         // invariant rather than reading out of bounds.
         let item = unsafe { ffi::PyList_GetItem(list.as_ptr(), index as Py_ssize_t) };
-        item.assume_borrowed_or_err(list.py())
-            .expect("list.get failed")
+        // SAFETY: `PyList_GetItem` returns a borrowed pointer to the item (NULL
+        // handled by the checked conversion), kept alive by the list's own
+        // reference for the borrow duration.
+        unsafe {
+            item.assume_borrowed_or_err(list.py())
+                .expect("list.get failed")
+        }
     }
 }
 
