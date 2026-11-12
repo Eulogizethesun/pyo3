@@ -210,16 +210,33 @@ unsafe fn call_vectorcall_kwargs<'py>(
         drop(stack);
         drop(kwnames);
 
-        if result.is_null() && unsafe { ffi::PyErr_Occurred() }.is_null() {
-            // The callee violated the vectorcall contract (NULL without an
-            // error set). CPython's own call wrappers turn this into a
-            // `SystemError`; synthesize one so the fetch below cannot fail.
-            unsafe {
-                ffi::PyErr_SetString(
-                    ffi::PyExc_SystemError,
-                    c"callable returned NULL without setting an exception".as_ptr(),
-                );
+        // Mirror CPython's `_Py_CheckFunctionResult` for callees that violate
+        // the vectorcall result contract (both directions). The call paths
+        // this fast path replaces all routed through that guard.
+        let exception_set = unsafe { !ffi::PyErr_Occurred().is_null() };
+        if result.is_null() {
+            if !exception_set {
+                // NULL without an error set: synthesize the `SystemError`
+                // CPython's wrappers raise, so the fetch below cannot fail.
+                unsafe {
+                    ffi::PyErr_SetString(
+                        ffi::PyExc_SystemError,
+                        c"callable returned NULL without setting an exception".as_ptr(),
+                    );
+                }
             }
+        } else if exception_set {
+            // A non-NULL result with an error set: drop the result and
+            // raise a `SystemError` with the pending error as its cause,
+            // exactly as the replaced CPython wrappers did.
+            unsafe { ffi::Py_DECREF(result) };
+            let err = crate::exceptions::PySystemError::new_err(
+                "callable returned a result with an exception set",
+            );
+            if let Some(cause) = crate::PyErr::take(py) {
+                err.set_cause(py, Some(cause));
+            }
+            return Err(err);
         }
 
         result.assume_owned_or_err(py)
