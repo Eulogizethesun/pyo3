@@ -741,6 +741,13 @@ fn extract_int_as_c_long(obj: Borrowed<'_, '_, PyAny>) -> Result<c_long, PyErr> 
         let mut overflow: std::ffi::c_int = 0;
         let value = unsafe { ffi::PyLong_AsLongAndOverflow(obj.as_ptr(), &mut overflow) };
         if overflow != 0 {
+            // CPython documents (and 3.10-3.14 all honor) that overflow sets
+            // the flag without raising; `PyLong_AsLong` then overwrites the
+            // error indicator with the `OverflowError`. Mirror that replace
+            // semantics for any interpreter that would also set an error.
+            if !unsafe { ffi::PyErr_Occurred() }.is_null() {
+                unsafe { ffi::PyErr_Clear() };
+            }
             Err(extract_int_overflow_error())
         } else if value == -1 && unsafe { !ffi::PyErr_Occurred().is_null() } {
             Err(extract_int_conversion_error(obj))
