@@ -97,6 +97,13 @@ pub(crate) fn call_with_interned_kwargs<'py>(
     positional: &[Bound<'py, PyAny>],
     kwargs: Borrowed<'_, 'py, PyDict>,
 ) -> Option<PyResult<Bound<'py, PyAny>>> {
+    // SAFETY: `kwargs` is a live dict object; reading the size field only.
+    let nkwargs = unsafe { (*kwargs.as_ptr().cast::<ffi::PyDictObject>()).ma_used };
+    if nkwargs == 0 {
+        // An empty kwargs dict has nothing to intern; CPython's own call path
+        // already short-circuits this case, so leave it to the regular path.
+        return None;
+    }
     // SAFETY: `function` is a live object for the whole call; the probe only
     // reads type metadata and the vectorcall slot, following CPython's own
     // `_PyVectorcall_Function` rules.
@@ -202,6 +209,18 @@ unsafe fn call_vectorcall_kwargs<'py>(
         }
         drop(stack);
         drop(kwnames);
+
+        if result.is_null() && unsafe { ffi::PyErr_Occurred() }.is_null() {
+            // The callee violated the vectorcall contract (NULL without an
+            // error set). CPython's own call wrappers turn this into a
+            // `SystemError`; synthesize one so the fetch below cannot fail.
+            unsafe {
+                ffi::PyErr_SetString(
+                    ffi::PyExc_SystemError,
+                    c"callable returned NULL without setting an exception".as_ptr(),
+                );
+            }
+        }
 
         result.assume_owned_or_err(py)
     }
@@ -417,6 +436,54 @@ mod tests {
             let unexpected = [("zz", 1)].into_py_dict(py).unwrap();
             let err = f.call((3, 4, 5), Some(&unexpected)).unwrap_err();
             assert!(err.to_string().contains("unexpected keyword argument"));
+
+            // An explicitly-passed empty kwargs dict is left to the regular
+            // path (nothing to intern); it must keep binding fine.
+            let g = py
+                .eval(c"lambda a, b, c, d=9, e=9: (a, b, c, d, e)", None, None)
+                .unwrap();
+            let empty = PyDict::new(py);
+            let bound: (i32, i32, i32, i32, i32) =
+                g.call((3, 4, 5), Some(&empty)).unwrap().extract().unwrap();
+            assert_eq!(bound, (3, 4, 5, 9, 9));
+
+            // A `str` subclass key is passed through un-interned and still
+            // binds by value.
+            let locals = PyDict::new(py);
+            py.run(
+                c"class S(str):
+    pass
+d = S('d')
+e = S('e')",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let sub = PyDict::new(py);
+            sub.set_item(locals.get_item("d").unwrap().unwrap(), 1)
+                .unwrap();
+            sub.set_item(locals.get_item("e").unwrap().unwrap(), 2)
+                .unwrap();
+            let bound: (i32, i32, i32, i32, i32) =
+                f.call((3, 4, 5), Some(&sub)).unwrap().extract().unwrap();
+            assert_eq!(bound, (3, 4, 5, 1, 2));
+
+            // `call_method` with kwargs shares the same dispatch after the
+            // attribute lookup.
+            let locals = PyDict::new(py);
+            py.run(
+                c"class K:\n    def m(self, a, b, c, d, e):\n        return (a, b, c, d, e)\nobj = K()",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let obj = locals.get_item("obj").unwrap().unwrap();
+            let bound: (i32, i32, i32, i32, i32) = obj
+                .call_method("m", (3, 4, 5), Some(&kwargs))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(bound, (3, 4, 5, 1, 2));
         })
     }
 
