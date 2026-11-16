@@ -1,11 +1,15 @@
+use crate::conversion::FromPyObjectOwned;
 use crate::err::{self, PyResult};
 use crate::ffi::{self, Py_ssize_t};
 use crate::ffi_ptr_ext::FfiPtrExt;
 use crate::internal_tricks::get_ssize_index;
+use crate::types::any::PyAnyMethods;
+use crate::types::fast_extract::{fast_or_pin, FastExtract, FastOrPinned};
 use crate::types::sequence::PySequenceMethods;
 use crate::types::{PySequence, PyTuple};
 use crate::{Borrowed, Bound, BoundObject, IntoPyObject, IntoPyObjectExt, PyAny, PyErr, Python};
 use std::iter::FusedIterator;
+use std::marker::PhantomData;
 #[cfg(feature = "nightly")]
 use std::num::NonZero;
 
@@ -222,25 +226,27 @@ pub trait PyListMethods<'py>: crate::sealed::Sealed {
     /// Returns an iterator over this list's items.
     fn iter(&self) -> BoundListIterator<'py>;
 
-    /// Like [`iter`][PyListMethods::iter], but produces an iterator which returns borrowed
-    /// objects, which is a slight performance optimization by avoiding a reference count
-    /// change per item.
+    /// Iterates over this list, converting each item to `T` on the fly.
     ///
-    /// Unlike the tuple equivalent, this is `unsafe` because the list is mutable.
+    /// This is a safe alternative to taking a reference count per item (which
+    /// is what [`iter`][PyListMethods::iter] does by yielding owned items):
+    /// items which are *exact* native objects (`int`, `float`) are read
+    /// directly inside the iterator step without any reference-count change,
+    /// while anything else (subclasses, custom `__index__` / `__float__`
+    /// implementors) is pinned — its reference count incremented — before the
+    /// conversion runs, so Python code which reenters during the conversion
+    /// cannot free it.
     ///
-    /// # Safety
+    /// The conversion of each item is exactly `item.extract()`, so error
+    /// behavior matches composing [`iter`][PyListMethods::iter] with `extract`:
+    /// each step yields a `PyResult`. Iteration order, the
+    /// `min(initial_length, current_length)` bound while mutating the list,
+    /// and the mutation-during-iteration semantics all match
+    /// [`iter`][PyListMethods::iter].
     ///
-    /// The caller must guarantee that:
-    ///
-    /// - While any item yielded by this iterator is alive, the list is not mutated in any
-    ///   way that could free or replace its items. This includes mutation by the caller
-    ///   itself as well as Python code re-entered while processing the items (e.g. a
-    ///   `__index__` implementation triggered from `extract`).
-    /// - On the free-threaded build, the caller holds the innermost critical section on
-    ///   the list for the duration of the iteration (the same discipline as other list
-    ///   iteration).
-    /// - On the non-limited API, the list does not contain null pointers (mirroring the
-    ///   contract of [`PyListMethods::get_item_unchecked`]).
+    /// `T` must be one of the native numeric types (see
+    /// [`FastExtract`](crate::types::iter::FastExtract)); other types can be
+    /// handled with `iter().map(Bound::extract)`.
     ///
     /// # Examples
     ///
@@ -248,29 +254,15 @@ pub trait PyListMethods<'py>: crate::sealed::Sealed {
     /// # use pyo3::prelude::*;
     /// # Python::attach(|py| {
     /// let list = pyo3::types::PyList::new(py, [1, 2, 3]).unwrap();
-    /// let sum: i64 = unsafe {
-    ///     list.iter_borrowed()
-    ///         .map(|item| item.extract::<i64>().unwrap())
-    ///         .sum()
-    /// };
+    /// let sum: i64 = list.iter_extract::<i64>()
+    ///     .map(|item| item.unwrap())
+    ///     .sum();
     /// assert_eq!(sum, 6);
     /// # });
     /// ```
-    ///
-    /// The following would be undefined behavior once `borrowed` is used again, because
-    /// `set_item` may drop the last reference to the original item (do not do this):
-    ///
-    /// ```rust,no_run
-    /// # use pyo3::prelude::*;
-    /// # Python::attach(|py| {
-    /// # let list = pyo3::types::PyList::new(py, [1, 2, 3]).unwrap();
-    /// let mut it = unsafe { list.iter_borrowed() };
-    /// let borrowed = it.next().unwrap();
-    /// list.set_item(0, 0).unwrap(); // may free the object `borrowed` points to
-    /// # let _ = &borrowed;
-    /// # });
-    /// ```
-    unsafe fn iter_borrowed<'a>(&'a self) -> BorrowedListIterator<'a, 'py>;
+    fn iter_extract<T>(&self) -> ExtractingListIterator<'py, T>
+    where
+        T: FastExtract + FromPyObjectOwned<'py>;
 
     /// Iterates over the contents of this list while holding a critical section on the list.
     /// This is useful when the GIL is disabled and the list is shared between threads.
@@ -487,9 +479,11 @@ impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
         BoundListIterator::new(self.clone())
     }
 
-    unsafe fn iter_borrowed<'a>(&'a self) -> BorrowedListIterator<'a, 'py> {
-        // SAFETY: the caller of `iter_borrowed` has upheld its safety contract.
-        BorrowedListIterator::new(self.as_borrowed())
+    fn iter_extract<T>(&self) -> ExtractingListIterator<'py, T>
+    where
+        T: FastExtract + FromPyObjectOwned<'py>,
+    {
+        ExtractingListIterator::new(self.clone())
     }
 
     /// Iterates over a list while holding a critical section, calling a closure on each item
@@ -993,52 +987,91 @@ impl ExactSizeIterator for BoundListIterator<'_> {
 
 impl FusedIterator for BoundListIterator<'_> {}
 
-/// Used by `PyList::iter_borrowed()`.
+/// Used by `PyListMethods::iter_extract`.
 ///
-/// Unlike the tuple equivalent ([`crate::types::iter::BorrowedTupleIterator`]), this iterator does
-/// NOT implement `FusedIterator`: a mutable list can shrink below the iterator's position
-/// (making `next()` return `None`) and then grow back, after which the per-step
-/// `min(initial_length, current_length)` clamp allows `next()` to return `Some` again.
+/// Yields `PyResult<T>` values converted from the list's items without taking
+/// a reference count per item: items which are *exact* native objects (`int`,
+/// `float`) are read directly inside the iterator step (see
+/// [`FastExtract`](crate::types::iter::FastExtract)), and every other item is
+/// pinned — its reference count incremented — *before* the ordinary
+/// extraction machinery can call back into Python. Because of that pinning
+/// this is a safe API: reentrant Python code (e.g. a `__index__` triggered by
+/// the conversion of a custom object) cannot free an item while it is being
+/// converted, no matter how the list is mutated in the meantime.
 ///
-/// Like the tuple borrowed iterator, this iterator takes no critical section internally;
-/// on the free-threaded build the caller must hold the innermost critical section on the
-/// list for the duration of the iteration (see the `iter_borrowed` safety contract).
-pub struct BorrowedListIterator<'a, 'py> {
-    list: Borrowed<'a, 'py, PyList>,
+/// The iteration guards match the owned [`BoundListIterator`]: the bound is
+/// `min(initial_length, current_length)`, so a list which shrinks ends the
+/// iteration early and a list which grows does not extend it.
+///
+/// Like the owned iterator's, this iterator does not implement
+/// `FusedIterator`: a mutable list can shrink below the iterator's position
+/// (making `next()` return `None`) and then grow back.
+pub struct ExtractingListIterator<'py, T> {
+    list: Bound<'py, PyList>,
     index: usize,
     length: usize,
+    _marker: PhantomData<fn() -> T>,
 }
 
-impl<'a, 'py> BorrowedListIterator<'a, 'py> {
-    fn new(list: Borrowed<'a, 'py, PyList>) -> Self {
+impl<'py, T: FastExtract + FromPyObjectOwned<'py>> ExtractingListIterator<'py, T> {
+    fn new(list: Bound<'py, PyList>) -> Self {
         let length = list.len();
-        BorrowedListIterator {
+        ExtractingListIterator {
             list,
             index: 0,
             length,
+            _marker: PhantomData,
         }
     }
 
-    /// Fetches the item at `index` without incrementing its reference count.
+    #[inline]
+    fn with_critical_section<R>(
+        &mut self,
+        f: impl FnOnce(&mut usize, &mut usize, &Bound<'py, PyList>) -> R,
+    ) -> R {
+        let Self {
+            list,
+            index,
+            length,
+            ..
+        } = self;
+        crate::sync::critical_section::with_critical_section(list, || f(index, length, list))
+    }
+
+    /// Converts the item at `index` from `list` into `T`.
     ///
     /// # Safety
     ///
-    /// - `index` must be less than the current length of the list, so that the read stays
-    ///   in bounds of the item array.
+    /// - `index` must be less than the current length of the list, so that
+    ///   the read stays in bounds of the item array.
     /// - The list must not contain null pointers (the same contract as
     ///   [`PyListMethods::get_item_unchecked`]).
     #[inline]
     #[cfg(not(Py_LIMITED_API))]
-    unsafe fn get_item(list: Borrowed<'a, 'py, PyList>, index: usize) -> Borrowed<'a, 'py, PyAny> {
-        // SAFETY: caller has upheld the safety contract.
-        unsafe {
-            ffi::PyList_GET_ITEM(list.as_ptr(), index as Py_ssize_t)
-                .assume_borrowed_unchecked(list.py())
+    #[deny(unsafe_op_in_unsafe_fn)]
+    unsafe fn extract_item(list: &Bound<'py, PyList>, index: usize) -> PyResult<T> {
+        let py = list.py();
+        // SAFETY: `index < length <= list.len()`; non-null contract above.
+        let item = unsafe { ffi::PyList_GET_ITEM(list.as_ptr(), index as Py_ssize_t) };
+        // Phase 1: the reentrance-free window. `fast_or_pin` reads the value
+        // via pure field reads when the item is an exact native object, or
+        // pins it (Py_INCREF) otherwise — neither branch can call into the
+        // interpreter or allocate, so the unpinned pointer cannot be freed
+        // while held (on the GIL build no other mutator can run; on the
+        // free-threaded build the caller-side critical section is held).
+        // SAFETY: `item` is a live object (from the slot); see phase 1.
+        let slot = unsafe { fast_or_pin::<T>(py, item) };
+        // Phase 2: ordinary conversion. Reentrant Python code may free the
+        // *slot's* copy, but pinned items are kept alive by the reference
+        // taken in phase 1, and fast-read items are already converted.
+        match slot {
+            FastOrPinned::Fast(value) => Ok(value),
+            FastOrPinned::Pinned(pinned) => pinned.extract().map_err(Into::into),
         }
     }
 
-    /// Fetches the item at `index` without incrementing its reference count, on the
-    /// limited API, where `PyList_GET_ITEM` is not available.
+    /// Converts the item at `index` from `list` into `T`, on the limited API,
+    /// where `PyList_GET_ITEM` is not available.
     ///
     /// # Panics
     ///
@@ -1046,52 +1079,74 @@ impl<'a, 'py> BorrowedListIterator<'a, 'py> {
     /// current_length) <= current_length` makes the only documented failure mode of
     /// `PyList_GetItem` (index out of bounds) impossible, so a `NULL` return means the
     /// invariant is broken and panicking is the intended failure mode (mirroring the
-    /// tuple borrowed iterator's fallback).
+    /// owned iterator's fallback).
     #[inline]
     #[cfg(Py_LIMITED_API)]
-    unsafe fn get_item(list: Borrowed<'a, 'py, PyList>, index: usize) -> Borrowed<'a, 'py, PyAny> {
-        // SAFETY: the FFI call is checked; the guard invariant keeps `index` in
-        // bounds of the current length, so a `NULL` return breaks the documented
-        // invariant rather than reading out of bounds.
-        let item = unsafe { ffi::PyList_GetItem(list.as_ptr(), index as Py_ssize_t) };
-        // SAFETY: `PyList_GetItem` returns a borrowed pointer to the item (NULL
-        // handled by the checked conversion), kept alive by the list's own
-        // reference for the borrow duration.
-        unsafe {
-            item.assume_borrowed_or_err(list.py())
-                .expect("list.get failed")
-        }
+    fn extract_item_limited(list: &Bound<'py, PyList>, index: usize) -> PyResult<T> {
+        // On the limited API the fast path is unavailable; `get_item` returns
+        // an owned (pinned) item, which is safe to convert however the list
+        // is mutated afterwards.
+        let pinned = list.get_item(index).expect("list.get failed");
+        pinned.extract().map_err(Into::into)
     }
 }
 
-impl<'a, 'py> Iterator for BorrowedListIterator<'a, 'py> {
-    type Item = Borrowed<'a, 'py, PyAny>;
+impl<'py, T: FastExtract + FromPyObjectOwned<'py>> Iterator for ExtractingListIterator<'py, T> {
+    type Item = PyResult<T>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let length = self.length.min(self.list.len());
-        let my_index = self.index;
-        if my_index < length {
-            self.index += 1;
-            // SAFETY: my_index < length <= list.len(); non-null contract from
-            // `iter_borrowed`'s safety section.
-            Some(unsafe { Self::get_item(self.list, my_index) })
-        } else {
-            None
+        #[cfg(not(Py_LIMITED_API))]
+        {
+            self.with_critical_section(|index, length, list| {
+                let length = (*length).min(list.len());
+                let my_index = *index;
+                if my_index < length {
+                    *index += 1;
+                    // SAFETY: my_index < length <= list.len(); non-null contract
+                    // above.
+                    Some(unsafe { Self::extract_item(list, my_index) })
+                } else {
+                    None
+                }
+            })
+        }
+        #[cfg(Py_LIMITED_API)]
+        {
+            self.with_critical_section(|index, length, list| {
+                let length = (*length).min(list.len());
+                let my_index = *index;
+                if my_index < length {
+                    *index += 1;
+                    Some(Self::extract_item_limited(list, my_index))
+                } else {
+                    None
+                }
+            })
         }
     }
 
     #[inline]
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        let length = self.length.min(self.list.len());
-        let target_index = self.index.checked_add(n)?;
-        if target_index < length {
-            self.index = target_index + 1;
-            // SAFETY: target_index < length <= list.len(); non-null contract.
-            Some(unsafe { Self::get_item(self.list, target_index) })
-        } else {
-            None
-        }
+        self.with_critical_section(|index, length, list| {
+            let length = (*length).min(list.len());
+            let target_index = (*index).checked_add(n)?;
+            if target_index < length {
+                *index = target_index + 1;
+                #[cfg(not(Py_LIMITED_API))]
+                {
+                    // SAFETY: target_index < length <= list.len(); non-null
+                    // contract.
+                    Some(unsafe { Self::extract_item(list, target_index) })
+                }
+                #[cfg(Py_LIMITED_API)]
+                {
+                    Some(Self::extract_item_limited(list, target_index))
+                }
+            } else {
+                None
+            }
+        })
     }
 
     #[inline]
@@ -1101,35 +1156,58 @@ impl<'a, 'py> Iterator for BorrowedListIterator<'a, 'py> {
     }
 }
 
-impl<'a, 'py> DoubleEndedIterator for BorrowedListIterator<'a, 'py> {
+impl<'py, T: FastExtract + FromPyObjectOwned<'py>> DoubleEndedIterator
+    for ExtractingListIterator<'py, T>
+{
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let current_length = self.length.min(self.list.len());
-        if self.index < current_length {
-            self.length = current_length - 1;
-            // SAFETY: current_length - 1 < list.len(); non-null contract.
-            Some(unsafe { Self::get_item(self.list, current_length - 1) })
-        } else {
-            None
-        }
+        self.with_critical_section(|index, length, list| {
+            let current_length = (*length).min(list.len());
+            if *index < current_length {
+                *length = current_length - 1;
+                #[cfg(not(Py_LIMITED_API))]
+                {
+                    // SAFETY: current_length - 1 < list.len(); non-null contract.
+                    Some(unsafe { Self::extract_item(list, current_length - 1) })
+                }
+                #[cfg(Py_LIMITED_API)]
+                {
+                    Some(Self::extract_item_limited(list, current_length - 1))
+                }
+            } else {
+                None
+            }
+        })
     }
 
     #[inline]
     fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
-        let length_size = self.length.min(self.list.len());
-        let target_from_end = n.checked_add(self.index)?;
-        if target_from_end < length_size {
-            let target_index = length_size - n - 1;
-            self.length = target_index;
-            // SAFETY: target_index < length_size <= list.len(); non-null contract.
-            Some(unsafe { Self::get_item(self.list, target_index) })
-        } else {
-            None
-        }
+        self.with_critical_section(|index, length, list| {
+            let length_size = (*length).min(list.len());
+            let target_from_end = n.checked_add(*index)?;
+            if target_from_end < length_size {
+                let target_index = length_size - n - 1;
+                *length = target_index;
+                #[cfg(not(Py_LIMITED_API))]
+                {
+                    // SAFETY: target_index < length_size <= list.len();
+                    // non-null contract.
+                    Some(unsafe { Self::extract_item(list, target_index) })
+                }
+                #[cfg(Py_LIMITED_API)]
+                {
+                    Some(Self::extract_item_limited(list, target_index))
+                }
+            } else {
+                None
+            }
+        })
     }
 }
 
-impl ExactSizeIterator for BorrowedListIterator<'_, '_> {
+impl<'py, T: FastExtract + FromPyObjectOwned<'py>> ExactSizeIterator
+    for ExtractingListIterator<'py, T>
+{
     /// Upper bound on the remaining items, computed from the length captured at
     /// iterator creation: if the list shrinks during iteration, `len()` can be
     /// greater than the number of items `next()` will still yield (the same
@@ -2000,109 +2078,97 @@ mod tests {
         })
     }
 
-    /// UT for `PyListMethods::iter_borrowed` — same items as the owned iterator.
-    /// # Brief: build a 100_000-element list, collect items via `iter()` and
-    /// `iter_borrowed()`, compare counts, order, and object identity.
+    /// UT for `PyListMethods::iter_extract` — same values as the owned iterator.
+    /// # Brief: build a 100_000-element int list, collect `iter_extract::<i64>`
+    /// and `iter()`+`extract` results, compare counts and order.
     #[test]
-    fn borrowed_iterator_yields_same_items_as_owned() {
+    fn iter_extract_yields_same_values_as_owned() {
         Python::attach(|py| {
             const LEN: usize = 100_000;
             let list = PyList::new(py, 0..LEN).unwrap();
-            let owned: Vec<_> = list.iter().map(|x| x.as_ptr()).collect();
-            let borrowed: Vec<_> = unsafe { list.iter_borrowed() }
-                .map(|x| x.as_ptr())
-                .collect();
-            assert_eq!(owned.len(), LEN);
-            assert_eq!(borrowed.len(), LEN);
-            assert!(owned.iter().zip(borrowed.iter()).all(|(a, b)| a == b));
+            let extracted: Vec<i64> = list.iter_extract::<i64>().map(|r| r.unwrap()).collect();
+            let owned: Vec<i64> = list.iter().map(|x| x.extract::<i64>().unwrap()).collect();
+            assert_eq!(extracted.len(), LEN);
+            assert_eq!(extracted, owned);
         });
     }
 
-    /// UT for `PyListMethods::iter_borrowed` — empty list yields nothing.
-    /// # Brief: `next()` is None and `ExactSizeIterator::len()` is 0.
+    /// UT for `iter_extract` fast path on floats.
     #[test]
-    fn borrowed_iterator_empty_list() {
+    fn iter_extract_floats_match_owned() {
+        Python::attach(|py| {
+            let list = PyList::new(py, [0.5f64, 1.25, 2.5, 3.75]).unwrap();
+            let extracted: Vec<f64> = list.iter_extract::<f64>().map(|r| r.unwrap()).collect();
+            let owned: Vec<f64> = list.iter().map(|x| x.extract::<f64>().unwrap()).collect();
+            assert_eq!(extracted, owned);
+        });
+    }
+
+    /// UT for `iter_extract` empty list.
+    #[test]
+    fn iter_extract_empty_list() {
         Python::attach(|py| {
             let list = PyList::empty(py);
-            let mut it = unsafe { list.iter_borrowed() };
+            let mut it = list.iter_extract::<i64>();
             assert!(it.next().is_none());
             assert_eq!(it.len(), 0);
         });
     }
 
-    /// UT for `BorrowedListIterator` clamp guard when the list shrinks.
-    /// # Brief: create iterator (len=4), consume 2 items, `del_item(0)` twice
-    /// (len=2); the next `next()` returns None because the clamped length is
-    /// `min(4, 2) = 2` and index=2; `len()` stays at the initial-length upper
-    /// bound 2 while `next()` is None — same shape as the owned `iter()`.
+    /// UT for `ExtractingListIterator` clamp guard when the list shrinks.
+    /// # Brief: same shape as the owned iterator clamp test: consume 2 items,
+    /// `del_item(0)` twice (len=2); the next `next()` returns None because the
+    /// clamped length is `min(4, 2) = 2` and index=2.
     #[test]
-    fn borrowed_iterator_clamps_when_list_shrinks() {
+    fn iter_extract_clamps_when_list_shrinks() {
         Python::attach(|py| {
             let list = PyList::new(py, [0, 1, 2, 3]).unwrap();
-            let mut it = unsafe { list.iter_borrowed() };
-            assert_eq!(it.next().unwrap().extract::<i64>().unwrap(), 0);
-            assert_eq!(it.next().unwrap().extract::<i64>().unwrap(), 1);
+            let mut it = list.iter_extract::<i64>();
+            assert_eq!(it.next().unwrap().unwrap(), 0);
+            assert_eq!(it.next().unwrap().unwrap(), 1);
             list.del_item(0).unwrap();
             list.del_item(0).unwrap();
             assert_eq!(list.len(), 2);
             assert!(it.next().is_none());
             assert_eq!(it.len(), 2);
-
-            // Same-shaped stepping against the owned iterator, on a fresh list.
-            let list = PyList::new(py, [0, 1, 2, 3]).unwrap();
-            let mut owned = list.iter();
-            assert_eq!(owned.next().unwrap().extract::<i64>().unwrap(), 0);
-            assert_eq!(owned.next().unwrap().extract::<i64>().unwrap(), 1);
-            list.del_item(0).unwrap();
-            list.del_item(0).unwrap();
-            assert_eq!(list.len(), 2);
-            assert!(owned.next().is_none());
-            assert_eq!(owned.len(), 2);
         });
     }
 
-    /// UT for `BorrowedListIterator` initial-length bound when the list grows.
-    /// # Brief: create iterator (len=2), append 2 more items; only the initial
-    /// 2 items are yielded and values come from the indices at creation time.
+    /// UT for `ExtractingListIterator` initial-length bound when the list grows.
     #[test]
-    fn borrowed_iterator_bounded_by_initial_length() {
+    fn iter_extract_bounded_by_initial_length() {
         Python::attach(|py| {
             let list = PyList::new(py, [10, 11]).unwrap();
-            let mut it = unsafe { list.iter_borrowed() };
+            let mut it = list.iter_extract::<i64>();
             list.append(12).unwrap();
             list.append(13).unwrap();
-            assert_eq!(it.next().unwrap().extract::<i64>().unwrap(), 10);
-            assert_eq!(it.next().unwrap().extract::<i64>().unwrap(), 11);
+            assert_eq!(it.next().unwrap().unwrap(), 10);
+            assert_eq!(it.next().unwrap().unwrap(), 11);
             assert!(it.next().is_none());
         });
     }
 
-    /// UT for `BorrowedListIterator::nth` O(1) specialization.
-    /// # Brief: len=50 list; `nth(10)` matches the owned iterator's `nth(10)`;
-    /// after that the index is 11 and a second `nth(5)` returns index 16
-    /// (the 17th element, 0-based).
+    /// UT for `ExtractingListIterator::nth` O(1) specialization.
     #[test]
-    fn borrowed_iterator_nth_matches_repeated_next() {
+    fn iter_extract_nth_matches_repeated_next() {
         Python::attach(|py| {
             const LEN: usize = 50;
             let list = PyList::new(py, 0..LEN).unwrap();
-            let mut it = unsafe { list.iter_borrowed() };
-            assert_eq!(it.nth(10).unwrap().extract::<i64>().unwrap(), 10);
-            assert_eq!(it.nth(5).unwrap().extract::<i64>().unwrap(), 16);
+            let mut it = list.iter_extract::<i64>();
+            assert_eq!(it.nth(10).unwrap().unwrap(), 10);
+            assert_eq!(it.nth(5).unwrap().unwrap(), 16);
             assert_eq!(list.iter().nth(10).unwrap().extract::<i64>().unwrap(), 10);
         });
     }
 
-    /// UT for `BorrowedListIterator::nth_back` O(1) specialization.
-    /// # Brief: len=50 list; `nth_back(10)` yields index 39 (the 11th item from
-    /// the end), matching the owned iterator.
+    /// UT for `ExtractingListIterator::nth_back` O(1) specialization.
     #[test]
-    fn borrowed_iterator_nth_back_matches_reverse() {
+    fn iter_extract_nth_back_matches_reverse() {
         Python::attach(|py| {
             const LEN: usize = 50;
             let list = PyList::new(py, 0..LEN).unwrap();
-            let mut it = unsafe { list.iter_borrowed() };
-            assert_eq!(it.nth_back(10).unwrap().extract::<i64>().unwrap(), 39);
+            let mut it = list.iter_extract::<i64>();
+            assert_eq!(it.nth_back(10).unwrap().unwrap(), 39);
             assert_eq!(
                 list.iter().nth_back(10).unwrap().extract::<i64>().unwrap(),
                 39
@@ -2110,35 +2176,128 @@ mod tests {
         });
     }
 
-    /// UT for `BorrowedListIterator` double-ended alternating consumption.
-    /// # Brief: len=4 list; next, next_back, next, next_back yield items
-    /// 0, 3, 1, 2; both directions return None afterwards.
+    /// UT for `ExtractingListIterator` double-ended alternating consumption.
     #[test]
-    fn borrowed_iterator_next_back_paired() {
+    fn iter_extract_next_back_paired() {
         Python::attach(|py| {
             let list = PyList::new(py, [0, 1, 2, 3]).unwrap();
-            let mut it = unsafe { list.iter_borrowed() };
-            assert_eq!(it.next().unwrap().extract::<i64>().unwrap(), 0);
-            assert_eq!(it.next_back().unwrap().extract::<i64>().unwrap(), 3);
-            assert_eq!(it.next().unwrap().extract::<i64>().unwrap(), 1);
-            assert_eq!(it.next_back().unwrap().extract::<i64>().unwrap(), 2);
+            let mut it = list.iter_extract::<i64>();
+            assert_eq!(it.next().unwrap().unwrap(), 0);
+            assert_eq!(it.next_back().unwrap().unwrap(), 3);
+            assert_eq!(it.next().unwrap().unwrap(), 1);
+            assert_eq!(it.next_back().unwrap().unwrap(), 2);
             assert!(it.next().is_none());
             assert!(it.next_back().is_none());
         });
     }
 
-    /// UT for `BorrowedListIterator` ExactSizeIterator tracking.
-    /// # Brief: len=4 list; len() is 4 before consumption and 2 after two
-    /// `next()` calls.
+    /// UT for `ExtractingListIterator` ExactSizeIterator tracking.
     #[test]
-    fn borrowed_iterator_exact_size() {
+    fn iter_extract_exact_size() {
         Python::attach(|py| {
             let list = PyList::new(py, [0, 1, 2, 3]).unwrap();
-            let mut it = unsafe { list.iter_borrowed() };
+            let mut it = list.iter_extract::<i64>();
             assert_eq!(it.len(), 4);
-            it.next().unwrap();
-            it.next().unwrap();
+            it.next().unwrap().unwrap();
+            it.next().unwrap().unwrap();
             assert_eq!(it.len(), 2);
+        });
+    }
+
+    /// UT for `iter_extract` error parity with `iter()`+`extract`.
+    /// # Brief: `[1, "str", 3]` yields Ok(1) then an Err whose Python type
+    /// matches the owned iterator's extraction error; a subsequent new
+    /// iterator still reads item 3 correctly (the error did not corrupt the
+    /// list).
+    #[test]
+    fn iter_extract_error_parity() {
+        Python::attach(|py| {
+            let list = PyList::new(py, [1i64, 3i64]).unwrap();
+            list.insert(1, "str").unwrap();
+            let mut it = list.iter_extract::<i64>();
+            assert_eq!(it.next().unwrap().unwrap(), 1);
+            let err = it.next().unwrap().unwrap_err();
+            let owned_err = list.iter().nth(1).unwrap().extract::<i64>().unwrap_err();
+            assert!(err.get_type(py).is(owned_err.get_type(py)));
+            // error did not disturb the list
+            assert_eq!(list.get_item(2).unwrap().extract::<i64>().unwrap(), 3);
+        });
+    }
+
+    /// UT for `iter_extract` reentrancy hardening — `__index__` replacing the
+    /// item's own slot during conversion.
+    /// # Brief: `[1, Evil(), 3]` where `Evil.__index__` replaces slot 1 with
+    /// 99 and returns 7. The pinning slow path must keep the `Evil` instance
+    /// alive across its own `__index__` execution, and the yielded values
+    /// must match the owned iterator + `extract` arm exactly (`[1, 7, 3]`).
+    /// This is the exact scenario which produced a dangling borrow with the
+    /// unsafe `iter_borrowed` design.
+    #[test]
+    fn iter_extract_reentrant_replacement_matches_owned() {
+        Python::attach(|py| {
+            let class_def = cr#"
+class Evil:
+    def __index__(self):
+        target[1] = 99
+        return 7
+"#;
+
+            let locals = crate::types::PyDict::new(py);
+            py.run(class_def, Some(&locals), None).unwrap();
+            let list = py
+                .eval(c"[1, Evil(), 3]", Some(&locals), None)
+                .unwrap()
+                .cast_into::<PyList>()
+                .unwrap();
+            locals.set_item("target", &list).unwrap();
+            let extracted: Vec<i64> = list.iter_extract::<i64>().map(|r| r.unwrap()).collect();
+            assert_eq!(extracted, vec![1, 7, 3]);
+
+            let locals = crate::types::PyDict::new(py);
+            py.run(class_def, Some(&locals), None).unwrap();
+            let list = py
+                .eval(c"[1, Evil(), 3]", Some(&locals), None)
+                .unwrap()
+                .cast_into::<PyList>()
+                .unwrap();
+            locals.set_item("target", &list).unwrap();
+            let owned: Vec<i64> = list.iter().map(|x| x.extract::<i64>().unwrap()).collect();
+            assert_eq!(owned, vec![1, 7, 3]);
+        });
+    }
+
+    /// UT for `iter_extract` reentrancy hardening — `__index__` clearing the
+    /// list during conversion.
+    /// # Brief: `[1, Evil(), 3]` where `Evil.__index__` clears the list.
+    /// Both `iter_extract` and the owned arm must stop at the same point
+    /// (the length clamp), yielding `[1, 7]`.
+    #[test]
+    fn iter_extract_reentrant_clear_matches_owned() {
+        Python::attach(|py| {
+            let class_def = cr#"
+class Evil:
+    def __index__(self):
+        target.clear()
+        return 7
+"#;
+
+            let run = |arm: &str| -> Vec<i64> {
+                let locals = crate::types::PyDict::new(py);
+                py.run(class_def, Some(&locals), None).unwrap();
+                let list = py
+                    .eval(c"[1, Evil(), 3]", Some(&locals), None)
+                    .unwrap()
+                    .cast_into::<PyList>()
+                    .unwrap();
+                locals.set_item("target", &list).unwrap();
+                match arm {
+                    "extract" => list.iter_extract::<i64>().map(|r| r.unwrap()).collect(),
+                    _ => list.iter().map(|x| x.extract::<i64>().unwrap()).collect(),
+                }
+            };
+
+            assert_eq!(run("extract"), vec![1, 7]);
+            assert_eq!(run("owned"), vec![1, 7]);
         });
     }
 }
