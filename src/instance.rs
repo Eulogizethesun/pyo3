@@ -2273,6 +2273,27 @@ where
     }
 }
 
+impl<'a, 'py, T> FromPyObject<'a, 'py> for Borrowed<'a, 'py, T>
+where
+    T: PyTypeCheck + 'a,
+{
+    type Error = CastError<'a, 'py>;
+
+    #[cfg(feature = "experimental-inspect")]
+    const INPUT_TYPE: PyStaticExpr = T::TYPE_HINT;
+
+    /// Extracts a *borrowed* reference from the source `PyObject` (zero
+    /// reference-count updates: the returned value borrows for `'a` from the
+    /// source, exactly like [`Borrowed::cast`]).
+    ///
+    /// This is the reference-count-free counterpart of the `Bound<'py, T>`
+    /// extraction above: the extracted value must not outlive the source it
+    /// was extracted from.
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        ob.cast()
+    }
+}
+
 impl<T> std::fmt::Display for Py<T>
 where
     T: PyTypeInfo,

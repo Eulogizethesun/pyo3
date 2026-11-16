@@ -877,3 +877,23 @@ fn test_with_default_item_enum() {
         assert_eq!(result, expected);
     });
 }
+
+#[test]
+fn test_borrowed_from_pyobject_extraction() {
+    Python::attach(|py| {
+        let any = PyList::empty(py).into_any();
+        let rc_before = unsafe { pyo3::ffi::Py_REFCNT(any.as_ptr()) };
+
+        // success: same object, zero reference-count updates, borrow tied to `any`
+        {
+            let borrowed: Borrowed<'_, '_, PyList> = any.extract().unwrap();
+            assert_eq!(borrowed.as_ptr(), any.as_ptr());
+            assert_eq!(unsafe { pyo3::ffi::Py_REFCNT(any.as_ptr()) }, rc_before);
+        }
+        assert_eq!(unsafe { pyo3::ffi::Py_REFCNT(any.as_ptr()) }, rc_before);
+
+        // failure: CastError
+        let s = PyString::new(py, "not a list");
+        assert!(s.extract::<Borrowed<'_, '_, PyList>>().is_err());
+    });
+}
