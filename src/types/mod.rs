@@ -187,6 +187,34 @@ macro_rules! pyobject_native_type_info(
             $(
                 #[inline]
                 fn is_type_of(obj: &$crate::Bound<'_, $crate::PyAny>) -> bool {
+                    // Fast path for exact instances of process-global static type
+                    // objects: a single pointer comparison short-circuits ahead of
+                    // the dependent `tp_flags` load performed by `$checkfunction`.
+                    // Pointer equality implies the check function would also
+                    // return true (an exact instance of the type is an instance
+                    // of the type per this macro's contract on `$checkfunction`),
+                    // so this is an optimization with identical semantics; the
+                    // check function remains the authority for subtypes.
+                    //
+                    // Gated to Python < 3.14, where `Py_TYPE` is an inline field
+                    // read; from 3.14 it is an out-of-line call and the extra
+                    // comparison would only add cost. `TYPE_OBJECT_IS_STATIC` is
+                    // false for heap-imported type objects (e.g. PyPy/GraalPy or
+                    // lazily-imported ABCs), for which this branch folds away.
+                    #[cfg(not(Py_3_14))]
+                    if <Self as $crate::type_object::PyTypeInfo>::TYPE_OBJECT_IS_STATIC {
+                        // SAFETY: `obj.as_ptr()` is a valid `PyObject` pointer and,
+                        // for static type objects, `type_object_raw` yields the
+                        // process-global `PyTypeObject` pointer.
+                        if unsafe {
+                            $crate::ffi::Py_IS_TYPE(
+                                obj.as_ptr(),
+                                <Self as $crate::type_object::PyTypeInfo>::type_object_raw(obj.py()),
+                            ) != 0
+                        } {
+                            return true;
+                        }
+                    }
                     #[allow(unused_unsafe, reason = "not all `$checkfunction` are unsafe fn")]
                     // SAFETY: `$checkfunction` is being called with a valid `PyObject` pointer
                     unsafe { $checkfunction(obj.as_ptr()) > 0 }
