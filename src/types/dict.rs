@@ -1,10 +1,14 @@
+use crate::conversion::FromPyObjectOwned;
 use crate::err::{self, PyErr, PyResult};
 use crate::ffi::Py_ssize_t;
 use crate::ffi_ptr_ext::FfiPtrExt;
 use crate::instance::{Borrowed, Bound};
 use crate::py_result_ext::PyResultExt;
+use crate::types::any::PyAnyMethods;
+use crate::types::fast_extract::{fast_or_pin, FastExtract, FastOrPinned};
 use crate::types::{PyAny, PyList, PyMapping};
 use crate::{ffi, BoundObject, IntoPyObject, IntoPyObjectExt, Python};
+use std::marker::PhantomData;
 
 /// Represents a Python `dict`.
 ///
@@ -172,31 +176,29 @@ pub trait PyDictMethods<'py>: crate::sealed::Sealed {
     /// so long as the set of keys does not change.
     fn iter(&self) -> BoundDictIterator<'py>;
 
-    /// Like [`iter`][PyDictMethods::iter], but produces an iterator which returns
-    /// borrowed `(key, value)` pairs, which is a slight performance optimization
-    /// by avoiding reference count changes per item.
+    /// Iterates over this dictionary, converting each `(key, value)` pair to
+    /// `(K, V)` on the fly.
+    ///
+    /// This is a safe alternative to taking a reference count per pair (which
+    /// is what [`iter`][PyDictMethods::iter] does by yielding owned items):
+    /// keys and values which are *exact* native objects (`int`, `float`) are
+    /// read directly inside the iterator step without any reference-count
+    /// change, while anything else (subclasses, custom `__index__` /
+    /// `__float__` implementors) is pinned — its reference count incremented —
+    /// *before* the conversion runs, so Python code which reenters during the
+    /// conversion cannot free it. Both members of a pair are pinned before
+    /// either conversion starts.
+    ///
+    /// The conversion of each member is exactly `member.extract()`, so error
+    /// behavior matches composing [`iter`][PyDictMethods::iter] with `extract`:
+    /// each step yields a `PyResult<(K, V)>`.
     ///
     /// The guards (and panic messages) match [`iter`][PyDictMethods::iter]:
     /// panicking on size changes and on key-set changes during iteration.
     ///
-    /// Unlike the owned iterator, this is `unsafe` because the dictionary is
-    /// mutable.
-    ///
-    /// # Safety
-    ///
-    /// The caller must guarantee that:
-    ///
-    /// - No keys are inserted or removed while the iterator is alive (the guards
-    ///   will panic on size changes and on key-set changes, as best-effort
-    ///   detection).
-    /// - While any `(key, value)` pair yielded by this iterator is alive, the
-    ///   dictionary is not mutated in any way other than replacing the value of
-    ///   an entry whose borrowed value is no longer used: a value replacement
-    ///   frees the previous value, so a previously yielded borrowed value must
-    ///   not be used again (evaluation order — extract first, mutate later — or
-    ///   an explicit drop guarantees this).
-    /// - On the free-threaded build, the caller holds the innermost critical
-    ///   section on the dict for the duration of the iteration.
+    /// `K` and `V` must be native numeric types (see
+    /// [`FastExtract`](crate::types::iter::FastExtract)); other types can be
+    /// handled with `iter().map(|(k, v)| (k.extract(), v.extract()))`.
     ///
     /// # Examples
     ///
@@ -206,32 +208,16 @@ pub trait PyDictMethods<'py>: crate::sealed::Sealed {
     /// let dict = pyo3::types::PyDict::new(py);
     /// dict.set_item(1, 10).unwrap();
     /// dict.set_item(2, 20).unwrap();
-    /// let sum: i64 = unsafe {
-    ///     dict.iter_borrowed()
-    ///         .map(|(key, _value)| key.extract::<i64>().unwrap())
-    ///         .sum()
-    /// };
+    /// let sum: i64 = dict.iter_extract::<i64, i64>()
+    ///     .map(|pair| pair.unwrap().0)
+    ///     .sum();
     /// assert_eq!(sum, 3);
     /// # });
     /// ```
-    ///
-    /// The following frees the object that `value` points to while `value` is
-    /// still alive, and would be undefined behavior once `value` is used again
-    /// (do not do this):
-    ///
-    /// ```rust,no_run
-    /// # use pyo3::prelude::*;
-    /// # Python::attach(|py| {
-    /// # let dict = pyo3::types::PyDict::new(py);
-    /// # dict.set_item(1, 10).unwrap();
-    /// let mut it = unsafe { dict.iter_borrowed() };
-    /// let (key, value) = it.next().unwrap();
-    /// let key = key.extract::<i64>().unwrap();
-    /// dict.set_item(key, 0).unwrap(); // frees the object `value` points to
-    /// # let _ = value;
-    /// # });
-    /// ```
-    unsafe fn iter_borrowed<'a>(&'a self) -> BorrowedDictIterator<'a, 'py>;
+    fn iter_extract<K, V>(&self) -> ExtractingDictIterator<'py, K, V>
+    where
+        K: FastExtract + FromPyObjectOwned<'py>,
+        V: FastExtract + FromPyObjectOwned<'py>;
 
     /// Iterates over the contents of this dictionary while holding a critical section on the dict.
     /// This is useful when the GIL is disabled and the dictionary is shared between threads.
@@ -408,9 +394,12 @@ impl<'py> PyDictMethods<'py> for Bound<'py, PyDict> {
         BoundDictIterator::new(self.clone())
     }
 
-    unsafe fn iter_borrowed<'a>(&'a self) -> BorrowedDictIterator<'a, 'py> {
-        // SAFETY: the caller of `iter_borrowed` has upheld its safety contract.
-        BorrowedDictIterator::new(self.as_borrowed())
+    fn iter_extract<K, V>(&self) -> ExtractingDictIterator<'py, K, V>
+    where
+        K: FastExtract + FromPyObjectOwned<'py>,
+        V: FastExtract + FromPyObjectOwned<'py>,
+    {
+        ExtractingDictIterator::new(self.clone())
     }
 
     fn locked_for_each<F>(&self, f: F) -> PyResult<()>
@@ -551,78 +540,6 @@ impl DictIterImpl {
                         unsafe { key.assume_borrowed_unchecked(py).to_owned() },
                         unsafe { value.assume_borrowed_unchecked(py).to_owned() },
                     ))
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// Variant of [`Self::next_unchecked`] which yields the key and value without
-    /// incrementing their reference counts, for the borrowed iterator.
-    ///
-    /// # Safety
-    ///
-    /// The same requirements as [`Self::next_unchecked`] apply: the dict should be
-    /// locked with a critical section on the free-threaded build and otherwise not
-    /// be shared between threads in code that releases the GIL. Additionally, the
-    /// caller must uphold the `iter_borrowed` safety contract (the dict is not
-    /// mutated in a way that frees or replaces items while the returned borrowed
-    /// pairs are alive).
-    #[deny(unsafe_op_in_unsafe_fn)]
-    #[inline]
-    unsafe fn next_borrowed_unchecked<'a, 'py>(
-        &mut self,
-        dict: &Borrowed<'a, 'py, PyDict>,
-    ) -> Option<(Borrowed<'a, 'py, PyAny>, Borrowed<'a, 'py, PyAny>)> {
-        match self {
-            Self::DictIter {
-                di_used,
-                remaining,
-                ppos,
-                ..
-            } => {
-                let ma_used = dict_len(dict);
-
-                // These checks are similar to what CPython does.
-                //
-                // If the dimension of the dict changes e.g. key-value pairs are removed
-                // or added during iteration, this will panic next time when `next` is called
-                if *di_used != ma_used {
-                    *di_used = -1;
-                    panic!("dictionary changed size during iteration");
-                };
-
-                // If the dict is changed in such a way that the length remains constant
-                // then this will panic at the end of iteration - similar to this:
-                //
-                // d = {"a":1, "b":2, "c": 3}
-                //
-                // for k, v in d.items():
-                //     d[f"{k}_"] = 4
-                //     del d[k]
-                //     print(k)
-                //
-                if *remaining == -1 {
-                    *di_used = -1;
-                    panic!("dictionary keys changed during iteration");
-                };
-
-                let mut key: *mut ffi::PyObject = std::ptr::null_mut();
-                let mut value: *mut ffi::PyObject = std::ptr::null_mut();
-
-                if unsafe { ffi::PyDict_Next(dict.as_ptr(), ppos, &mut key, &mut value) != 0 } {
-                    *remaining -= 1;
-                    let py = dict.py();
-                    // Safety:
-                    // - PyDict_Next returns borrowed values
-                    // - we have already checked that `PyDict_Next` succeeded, so we can assume these to be non-null
-                    Some(unsafe {
-                        (
-                            key.assume_borrowed_unchecked(py),
-                            value.assume_borrowed_unchecked(py),
-                        )
-                    })
                 } else {
                     None
                 }
@@ -838,25 +755,35 @@ impl<'py> IntoIterator for &Bound<'py, PyDict> {
     }
 }
 
-/// Used by `PyDict::iter_borrowed()`.
+/// Used by `PyDictMethods::iter_extract`.
 ///
-/// Like the owned [`BoundDictIterator`] (whose guards and panic messages this
-/// iterator mirrors), but yields borrowed `(key, value)` pairs without changing
-/// reference counts per item. Like the list borrowed iterator, this iterator
-/// takes no critical section internally; on the free-threaded build the caller
-/// must hold the innermost critical section on the dict for the duration of the
-/// iteration (see the `iter_borrowed` safety contract).
+/// Yields `PyResult<(K, V)>` values converted from the dict's entries without
+/// taking a reference count per pair: keys and values which are *exact* native
+/// objects (`int`, `float`) are read directly inside the iterator step (see
+/// [`FastExtract`](crate::types::iter::FastExtract)), and every other member
+/// is pinned — its reference count incremented — *before* the ordinary
+/// extraction machinery can call back into Python. Both members of a pair are
+/// fast-read-or-pinned before either conversion starts, so reentrant Python
+/// code (e.g. a `__index__` triggered by the conversion of a custom key)
+/// cannot free the not-yet-converted member of the current pair. Because of
+/// that pinning this is a safe API.
+///
+/// The guards (and panic messages) mirror the owned [`BoundDictIterator`]:
+/// panicking on size changes and on key-set changes during iteration.
 ///
 /// Unlike the owned iterator, the `count` specialization is not carried over
 /// (`count()` uses the default `O(n)` walk instead of the owned iterator's
 /// `O(1)`), and neither are the free-threaded `fold`-family specializations.
-pub struct BorrowedDictIterator<'a, 'py> {
-    dict: Borrowed<'a, 'py, PyDict>,
+pub struct ExtractingDictIterator<'py, K, V> {
+    dict: Bound<'py, PyDict>,
     inner: DictIterImpl,
+    _marker: PhantomData<fn() -> (K, V)>,
 }
 
-impl<'a, 'py> BorrowedDictIterator<'a, 'py> {
-    fn new(dict: Borrowed<'a, 'py, PyDict>) -> Self {
+impl<'py, K: FastExtract + FromPyObjectOwned<'py>, V: FastExtract + FromPyObjectOwned<'py>>
+    ExtractingDictIterator<'py, K, V>
+{
+    fn new(dict: Bound<'py, PyDict>) -> Self {
         let remaining = dict_len(&dict);
 
         Self {
@@ -866,20 +793,123 @@ impl<'a, 'py> BorrowedDictIterator<'a, 'py> {
                 di_used: remaining,
                 remaining,
             },
+            _marker: PhantomData,
+        }
+    }
+
+    /// One guarded step: run the mutation guards, advance `PyDict_Next`, and
+    /// convert the yielded pair.
+    ///
+    /// # Safety
+    ///
+    /// On the free-threaded build, the dict's critical section must be held
+    /// (the caller wraps this in `with_critical_section`); on other builds the
+    /// GIL is held by the caller running this code.
+    #[deny(unsafe_op_in_unsafe_fn)]
+    #[inline]
+    unsafe fn next_pair_unchecked(
+        inner: &mut DictIterImpl,
+        dict: &Bound<'py, PyDict>,
+    ) -> Option<PyResult<(K, V)>> {
+        let py = dict.py();
+        match inner {
+            DictIterImpl::DictIter {
+                di_used,
+                remaining,
+                ppos,
+                ..
+            } => {
+                let ma_used = dict_len(dict);
+
+                // These checks are similar to what CPython does.
+                //
+                // If the dimension of the dict changes e.g. key-value pairs are removed
+                // or added during iteration, this will panic next time when `next` is called
+                if *di_used != ma_used {
+                    *di_used = -1;
+                    panic!("dictionary changed size during iteration");
+                };
+
+                // If the dict is changed in such a way that the length remains constant
+                // then this will panic at the end of iteration - similar to this:
+                //
+                // d = {"a":1, "b":2, "c": 3}
+                //
+                // for k, v in d.items():
+                //     d[f"{k}_"] = 4
+                //     del d[k]
+                //     print(k)
+                //
+                if *remaining == -1 {
+                    *di_used = -1;
+                    panic!("dictionary keys changed during iteration");
+                };
+
+                let mut key: *mut ffi::PyObject = std::ptr::null_mut();
+                let mut value: *mut ffi::PyObject = std::ptr::null_mut();
+
+                if unsafe { ffi::PyDict_Next(dict.as_ptr(), ppos, &mut key, &mut value) != 0 } {
+                    *remaining -= 1;
+                    // Phase 1: the reentrance-free window. Each member is read
+                    // via pure field reads when it is an exact native object,
+                    // or pinned (Py_INCREF) otherwise — neither branch can
+                    // call into the interpreter or allocate, so the unpinned
+                    // pointers cannot be freed while held. Both members are
+                    // handled before either conversion starts, so a reentry
+                    // from the key's conversion cannot free the value's
+                    // slot-of-origin before the value is pinned.
+                    // Safety: `PyDict_Next` succeeded, so these are live
+                    // non-null objects; see phase 1.
+                    let key_slot = unsafe { fast_or_pin::<K>(py, key) };
+                    let value_slot = unsafe { fast_or_pin::<V>(py, value) };
+                    // Phase 2: ordinary conversions. Reentrant Python code
+                    // may mutate the dict (the guards above police that on
+                    // the next step), but pinned members are kept alive by
+                    // the references taken in phase 1, and fast-read members
+                    // are already converted.
+                    let key = match key_slot {
+                        FastOrPinned::Fast(k) => k,
+                        FastOrPinned::Pinned(pinned) => match pinned.extract::<K>() {
+                            Ok(k) => k,
+                            Err(e) => return Some(Err(e.into())),
+                        },
+                    };
+                    let value = match value_slot {
+                        FastOrPinned::Fast(v) => v,
+                        FastOrPinned::Pinned(pinned) => match pinned.extract::<V>() {
+                            Ok(v) => v,
+                            Err(e) => return Some(Err(e.into())),
+                        },
+                    };
+                    Some(Ok((key, value)))
+                } else {
+                    None
+                }
+            }
         }
     }
 }
 
-impl<'a, 'py> Iterator for BorrowedDictIterator<'a, 'py> {
-    type Item = (Borrowed<'a, 'py, PyAny>, Borrowed<'a, 'py, PyAny>);
+impl<'py, K: FastExtract + FromPyObjectOwned<'py>, V: FastExtract + FromPyObjectOwned<'py>> Iterator
+    for ExtractingDictIterator<'py, K, V>
+{
+    type Item = PyResult<(K, V)>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        // SAFETY: the caller of `iter_borrowed` has upheld its safety contract
-        // (no mutation that frees or replaces items while borrowed pairs are
-        // alive; the caller holds the innermost critical section on the
-        // free-threaded build).
-        unsafe { self.inner.next_borrowed_unchecked(&self.dict) }
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            let Self { dict, inner, .. } = self;
+            inner.with_critical_section(dict, |inner| unsafe {
+                Self::next_pair_unchecked(inner, dict)
+            })
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            // Safety: the GIL is held by the caller running this code, so no
+            // other thread can mutate the dict during the step.
+            unsafe { Self::next_pair_unchecked(&mut self.inner, &self.dict) }
+        }
     }
 
     #[inline]
@@ -889,7 +919,9 @@ impl<'a, 'py> Iterator for BorrowedDictIterator<'a, 'py> {
     }
 }
 
-impl ExactSizeIterator for BorrowedDictIterator<'_, '_> {
+impl<'py, K: FastExtract + FromPyObjectOwned<'py>, V: FastExtract + FromPyObjectOwned<'py>>
+    ExactSizeIterator for ExtractingDictIterator<'py, K, V>
+{
     /// Upper bound on the remaining items, computed from the entry count
     /// captured at iterator creation: if the dict shrinks during iteration,
     /// `len()` can be greater than the number of items `next()` will still
@@ -1034,7 +1066,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{PyAnyMethods as _, PyTuple};
+    use crate::types::PyTuple;
     use std::collections::{BTreeMap, HashMap};
 
     #[test]
@@ -1880,11 +1912,11 @@ mod tests {
         })
     }
 
-    /// UT for `PyDictMethods::iter_borrowed` — same items as the owned iterator.
-    /// # Brief: build a 100_000-entry dict, collect (key, value) pointer pairs via
-    /// `iter()` and `iter_borrowed()`, compare counts, order, and identities.
+    /// UT for `PyDictMethods::iter_extract` — same pairs as the owned iterator.
+    /// # Brief: build a 100_000-entry int→int dict, collect `iter_extract`
+    /// pairs and `iter()`+`extract` pairs, compare counts and order.
     #[test]
-    fn borrowed_iterator_yields_same_items_as_owned() {
+    fn iter_extract_yields_same_pairs_as_owned() {
         Python::attach(|py| {
             const LEN: usize = 100_000;
             let mut map = std::collections::HashMap::new();
@@ -1892,35 +1924,37 @@ mod tests {
                 map.insert(i as u64, (i as u64) * 2);
             }
             let dict = (&map).into_pyobject(py).unwrap();
-            let owned: Vec<_> = dict.iter().map(|(k, v)| (k.as_ptr(), v.as_ptr())).collect();
-            let borrowed: Vec<_> = unsafe { dict.iter_borrowed() }
-                .map(|(k, v)| (k.as_ptr(), v.as_ptr()))
+            let extracted: Vec<(u64, u64)> = dict
+                .iter_extract::<u64, u64>()
+                .map(|r| r.unwrap())
                 .collect();
-            assert_eq!(owned.len(), LEN);
-            assert_eq!(borrowed.len(), LEN);
-            assert!(owned.iter().zip(borrowed.iter()).all(|(a, b)| a == b));
+            let owned: Vec<(u64, u64)> = dict
+                .iter()
+                .map(|(k, v)| (k.extract().unwrap(), v.extract().unwrap()))
+                .collect();
+            assert_eq!(extracted.len(), LEN);
+            assert_eq!(extracted, owned);
         });
     }
 
-    /// UT for `PyDictMethods::iter_borrowed` — empty dict yields nothing.
-    /// # Brief: `next()` is None and `ExactSizeIterator::len()` is 0.
+    /// UT for `PyDictMethods::iter_extract` — empty dict yields nothing.
     #[test]
-    fn borrowed_iterator_empty_dict() {
+    fn iter_extract_empty_dict() {
         Python::attach(|py| {
             let dict = PyDict::new(py);
-            let mut it = unsafe { dict.iter_borrowed() };
+            let mut it = dict.iter_extract::<i64, i64>();
             assert!(it.next().is_none());
             assert_eq!(it.len(), 0);
         });
     }
 
-    /// UT for `BorrowedDictIterator` value replacement during iteration.
-    /// # Brief: iterate with `iter_borrowed()`, extract the key first, then
-    /// `set_item` with the original value plus 7; iteration completes without
-    /// panicking and every value ends up at original + 7 (mirroring the owned
-    /// iterator's `test_iter_value_mutated`, plus a final-state assertion).
+    /// UT for `ExtractingDictIterator` value replacement during iteration.
+    /// # Brief: iterate with `iter_extract`, `set_item` with the original
+    /// value plus 7; iteration completes without panicking and every value
+    /// ends up at original + 7 (mirroring the owned iterator's
+    /// `test_iter_value_mutated`).
     #[test]
-    fn borrowed_iterator_value_mutated() {
+    fn iter_extract_value_mutated() {
         Python::attach(|py| {
             let mut v = HashMap::new();
             v.insert(7, 32);
@@ -1929,9 +1963,7 @@ mod tests {
 
             let dict = (&v).into_pyobject(py).unwrap();
 
-            for (key, value) in unsafe { dict.iter_borrowed() } {
-                let key = key.extract::<i32>().unwrap();
-                let value = value.extract::<i32>().unwrap();
+            for (key, value) in dict.iter_extract::<i32, i32>().map(|r| r.unwrap()) {
                 dict.set_item(key, value + 7).unwrap();
             }
 
@@ -1950,12 +1982,11 @@ mod tests {
         });
     }
 
-    /// UT for `BorrowedDictIterator` guard — inserting a key during iteration panics.
-    /// # Brief: iterate with `iter_borrowed()` and insert new keys; the next
-    /// `next()` panics with "dictionary changed size during iteration".
+    /// UT for `ExtractingDictIterator` guard — inserting a key during
+    /// iteration panics.
     #[test]
     #[should_panic]
-    fn borrowed_iterator_key_mutated() {
+    fn iter_extract_key_mutated() {
         Python::attach(|py| {
             let mut v = HashMap::new();
             for i in 0..10 {
@@ -1963,10 +1994,11 @@ mod tests {
             }
             let dict = v.into_pyobject(py).unwrap();
 
-            for (i, (key, value)) in unsafe { dict.iter_borrowed() }.enumerate() {
-                let key = key.extract::<i32>().unwrap();
-                let value = value.extract::<i32>().unwrap();
-
+            for (i, (key, value)) in dict
+                .iter_extract::<i32, i32>()
+                .map(|r| r.unwrap())
+                .enumerate()
+            {
                 dict.set_item(key + 1, value + 1).unwrap();
 
                 if i > 1000 {
@@ -1977,13 +2009,11 @@ mod tests {
         });
     }
 
-    /// UT for `BorrowedDictIterator` guard — replacing keys at constant length panics.
-    /// # Brief: iterate with `iter_borrowed()`, delete each key and insert a new one
-    /// (length stays constant); the scan end panics with "dictionary keys changed
-    /// during iteration".
+    /// UT for `ExtractingDictIterator` guard — replacing keys at constant
+    /// length panics.
     #[test]
     #[should_panic]
-    fn borrowed_iterator_key_mutated_constant_len() {
+    fn iter_extract_key_mutated_constant_len() {
         Python::attach(|py| {
             let mut v = HashMap::new();
             for i in 0..10 {
@@ -1991,9 +2021,11 @@ mod tests {
             }
             let dict = v.into_pyobject(py).unwrap();
 
-            for (i, (key, value)) in unsafe { dict.iter_borrowed() }.enumerate() {
-                let key = key.extract::<i32>().unwrap();
-                let value = value.extract::<i32>().unwrap();
+            for (i, (key, value)) in dict
+                .iter_extract::<i32, i32>()
+                .map(|r| r.unwrap())
+                .enumerate()
+            {
                 dict.del_item(key).unwrap();
                 dict.set_item(key + 1, value + 1).unwrap();
 
@@ -2005,22 +2037,71 @@ mod tests {
         });
     }
 
-    /// UT for `BorrowedDictIterator` ExactSizeIterator tracking.
-    /// # Brief: len=4 dict; len() is 4 before consumption and 2 after two
-    /// `next()` calls.
+    /// UT for `ExtractingDictIterator` ExactSizeIterator tracking.
     #[test]
-    fn borrowed_iterator_exact_size() {
+    fn iter_extract_exact_size() {
         Python::attach(|py| {
             let mut v = HashMap::new();
             for i in 0..4 {
                 v.insert(i, i);
             }
             let dict = v.into_pyobject(py).unwrap();
-            let mut it = unsafe { dict.iter_borrowed() };
+            let mut it = dict.iter_extract::<i64, i64>();
             assert_eq!(it.len(), 4);
-            it.next().unwrap();
-            it.next().unwrap();
+            it.next().unwrap().unwrap();
+            it.next().unwrap().unwrap();
             assert_eq!(it.len(), 2);
+        });
+    }
+
+    /// UT for `iter_extract` reentrancy hardening — a custom `__index__` key
+    /// replacing the current entry's value during conversion.
+    /// # Brief: `{Evil(): 1, 5: 6}` where `Evil.__index__` returns 42 and
+    /// replaces the value of its own entry with 9. The pinning slow path must
+    /// keep both members alive across the reentry, the yielded pair must be
+    /// `(42, 1)` (the value is pinned before the key's conversion runs), and
+    /// the final dict state must show the replacement. This is the exact
+    /// scenario which dangled with the unsafe `iter_borrowed` design.
+    #[test]
+    fn iter_extract_reentrant_value_replacement() {
+        Python::attach(|py| {
+            let class_def = cr#"
+class Evil:
+    def __index__(self):
+        target[target_key()] = 9
+        return 42
+
+def target_key():
+    for k in target:
+        return k
+"#;
+
+            let locals = crate::types::PyDict::new(py);
+            py.run(class_def, Some(&locals), None).unwrap();
+            let dict = py
+                .eval(c"{Evil(): 1, 5: 6}", Some(&locals), None)
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            locals.set_item("target", &dict).unwrap();
+
+            let pairs: Vec<(i64, i64)> = dict
+                .iter_extract::<i64, i64>()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(pairs, vec![(42, 1), (5, 6)]);
+
+            // the reentry replaced the first entry's value; the new value
+            // must be visible afterwards without corrupting anything. (The
+            // key itself is the `Evil` instance; extracting it would reenter
+            // `__index__` again, so assert on the value only.)
+            let first_value = dict
+                .iter()
+                .next()
+                .map(|(_, v)| v.extract::<i64>().unwrap())
+                .unwrap();
+            assert_eq!(first_value, 9);
+            assert_eq!(dict.len(), 2);
         });
     }
 }
