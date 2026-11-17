@@ -340,10 +340,30 @@ impl<'py> PyStringMethods<'py> for Bound<'py, PyString> {
 impl<'a> Borrowed<'a, '_, PyString> {
     #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
     pub(crate) fn to_str(self) -> PyResult<&'a str> {
+        let ptr = self.as_ptr();
+
+        // Fast path: a ready, compact, ASCII `str` stores its UTF-8 bytes inline
+        // right after the object header, and its character length equals its byte
+        // length. `PyUnicode_AsUTF8AndSize` returns exactly that pointer/length for
+        // this case (its first two branches), so reading the object fields inline
+        // avoids one cross-DSO call without changing semantics.
+        //
+        // Everything else (non-ASCII, legacy/non-compact storage, not-yet-ready
+        // objects, limited API, GraalPy/PyPy, Python 3.14 where the accessors are
+        // out-of-line functions again) keeps using `PyUnicode_AsUTF8AndSize`.
+        #[cfg(all(not(Py_LIMITED_API), not(GraalPy), not(PyPy), not(Py_3_14)))]
+        if unsafe { ffi::PyUnicode_IS_READY(ptr) != 0 && ffi::PyUnicode_IS_COMPACT_ASCII(ptr) != 0 }
+        {
+            let size = unsafe { ffi::PyUnicode_GET_LENGTH(ptr) } as usize;
+            let data = unsafe { ffi::PyUnicode_DATA(ptr) }.cast::<u8>();
+            return Ok(unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, size))
+            });
+        }
+
         // PyUnicode_AsUTF8AndSize only available on limited API starting with 3.10.
         let mut size: ffi::Py_ssize_t = 0;
-        let data: *const u8 =
-            unsafe { ffi::PyUnicode_AsUTF8AndSize(self.as_ptr(), &mut size).cast() };
+        let data: *const u8 = unsafe { ffi::PyUnicode_AsUTF8AndSize(ptr, &mut size).cast() };
         if data.is_null() {
             Err(crate::PyErr::fetch(self.py()))
         } else {
