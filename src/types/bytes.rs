@@ -192,8 +192,16 @@ impl<'a> Borrowed<'a, '_, PyBytes> {
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn as_bytes(self) -> &'a [u8] {
         unsafe {
-            let buffer = ffi::PyBytes_AsString(self.as_ptr()) as *const u8;
-            let length = ffi::PyBytes_Size(self.as_ptr()) as usize;
+            #[cfg(not(Py_LIMITED_API))]
+            let (buffer, length) = (
+                ffi::PyBytes_AS_STRING(self.as_ptr()) as *const u8,
+                ffi::PyBytes_GET_SIZE(self.as_ptr()) as usize,
+            );
+            #[cfg(Py_LIMITED_API)]
+            let (buffer, length) = (
+                ffi::PyBytes_AsString(self.as_ptr()) as *const u8,
+                ffi::PyBytes_Size(self.as_ptr()) as usize,
+            );
             debug_assert!(!buffer.is_null());
             std::slice::from_raw_parts(buffer, length)
         }
