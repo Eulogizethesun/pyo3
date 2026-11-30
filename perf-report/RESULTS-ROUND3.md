@@ -54,6 +54,29 @@
   3. 机制上该快路在目标 bench 中不被触发：`Python::attach` 的 guard 每次调用结束即析构（`src/marker.rs:414-415`），忙等循环每轮计数都是 0，走 `do_attach_unchecked` 冷路径；`current > 0` 的合并分支不执行，测得的位移只能来自代码布局。
 - **适用面**：该改动只在「同一线程嵌套 attach」场景省一次 TLS 读写（亚 µs 级、单次调用不可测），本 campaign 无对应 bench 点位；不纳入。
 
+### R2-05 引用池去 `OnceLock` + `pending_count` 独立 cache line —— REJECT（低于门槛）
+
+- **目标点**：`drop_many_objects_multiple_threads`（`bench_py`，5 线程各 drop 200 个 `Py`，主线程忙等 attach）
+- **实现**：
+  1. `src/internal/state.rs` 的 `static POOL: OnceLock<ReferencePool>` 改为 `static POOL: ReferencePool`（`ReferencePool::new` 已是 `const fn`），`get_pool()` 直接返回 `&POOL`；`drop_deferred_references` 不再有 `POOL.get()` 的 `OnceLock` 状态读取与分支。
+  2. `pending_count` 从 `ReferencePool` 结构体中提出，改为独立的 `#[repr(align(64))] struct PendingCount(AtomicUsize)` 静态量，使其独占一条 cache line，不再与池 `Mutex` 的状态字共线；所有 `fetch_add`/`fetch_sub`/`load` 改走 `PENDING_COUNT.0`。计数先增后取、先减后处理的顺序与注释语义完全不变。
+- **测试**：实现态 `CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → **878 passed, 0 failed**。之后已 `git checkout -- src/internal/state.rs` 回退，补丁快照保存于 `workflow/ab3/patch-R2-05.diff`（不提交）。
+- **A/B 命令**：
+  - base：`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow/ab3/base-R2-05.txt 1` ×3
+  - opt：`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab3/opt-R2-05.txt 1` ×3
+  - 对比：`python workflow/compare.py workflow/ab3/base-R2-05.txt workflow/ab3/opt-R2-05.txt`
+- **中位数（ns/iter，3/3）**：
+
+| bench 点 | base | opt | delta |
+|---|---:|---:|---:|
+| `drop_many_objects_multiple_threads`（目标） | 7500 | 7643 | **+1.9%** |
+
+  目标点原始采样：base 7488/7500/8236（±1060/±1054/±850）；opt 7578/8185/7643（±1151/±1090/±457）。两组分布重叠，+1.9% 未达 ≥5% 门槛。
+- **布局效应（如实记录）**：`bench_py` 在固定点位中只有 `drop_many_objects_multiple_threads` 一个点，**无同 bench 文件独立对照点**。全表无关点位漂移为：`list_get_item_unchecked` −13.3%、`tuple_nth_back` +14.9%、`tuple_nth` +11.5%、`list_get_item` −5.8%，其余 ≤±6.7%。这些点位与引用池无关，属同源码不同构建的代码布局效应，不能归因给补丁，也不能用来佐证目标点收益。
+- **判定**：REJECT。目标点无 ≥5% 改善。
+- **机制分析（测量为准，原因为推算）**：两条改动路径在目标 bench 中确实被命中——worker 线程 detached drop 每 64 个 flush 一次（5 线程 × 200 个 ≈ 15 次 flush/轮，更新 `pending_count` 与 mutex），主线程忙等循环每轮 `Python::attach` 都会进 `drop_deferred_references` 读取池计数。但效应量受限于：(1) 忙等循环在 ~7.5 µs 窗口内只执行约 10~25 次，每次省一次 `OnceLock`加载/分支仅 ns 级；(2) 每轮仅约 15 次 flush，false-sharing 窗口极短；(3) 窗口耗时主要由 `PyGILState_Ensure`、线程唤醒与 barrier 同步主导。故收益必然远低于 5%，与测量一致。
+- **适用面**：只有「大量线程持续 detached drop、频繁 flush 全局池，且同时有热 attach/drain 循环」的负载才可能体现；本 campaign 的 bench 粒度下不可观测，不纳入。
+
 ## 洁净收口
 
 （待 p2）
@@ -64,6 +87,6 @@
 |---|---|---:|---|
 | R2-03 | `set_new` | +17.7% | REJECT（回归） |
 | R2-04 | `drop_many_objects_multiple_threads` | −5.2%（协议）/ −4.9%（同目录对照） | REJECT（低于门槛 + 快路未触发 + 布局漂移） |
-| R2-05 | `drop_many_objects_multiple_threads` | — | 待判定 |
+| R2-05 | `drop_many_objects_multiple_threads` | +1.9% | REJECT（低于门槛 + 布局漂移） |
 | R2-09 | `tuple_nth` / `tuple_nth_back` | — | 待判定 |
 | R2-10 | `drop_many_objects_multiple_threads` | — | 待判定 |
