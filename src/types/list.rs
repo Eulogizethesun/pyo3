@@ -287,6 +287,25 @@ pub trait PyListMethods<'py>: crate::sealed::Sealed {
     fn to_tuple(&self) -> Bound<'py, PyTuple>;
 }
 
+/// Out-of-range fallback for [`PyListMethods::get_item`] on the field-read fast path.
+///
+/// Kept `#[cold]` and out of line so the hot success path stays small; the
+/// error text and reference counting come from CPython's own `PyList_GetItemRef`.
+#[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+#[cold]
+#[inline(never)]
+unsafe fn get_item_out_of_range<'py>(
+    py: Python<'py>,
+    list: *mut ffi::PyObject,
+    index: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: `list` is a live list pointer and `index` is unused except for the
+    // `IndexError` CPython raises, so this is the same call as the baseline path.
+    unsafe {
+        ffi::compat::PyList_GetItemRef(list, index as Py_ssize_t).assume_owned_or_err(py)
+    }
+}
+
 impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
     /// Returns the length of the list.
     #[inline]
@@ -329,6 +348,31 @@ impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
     /// ```
     #[inline]
     fn get_item(&self, index: usize) -> PyResult<Bound<'py, PyAny>> {
+        // Fast path: on non-limited builds with the GIL, read the length and
+        // the item slot directly instead of paying a cross-DSO call. This
+        // mirrors CPython 3.14's own inline `PyList_GET_SIZE`/`PyList_GET_ITEM`.
+        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+        {
+            // SAFETY: on the GIL build no other thread can mutate the list
+            // between the in-bounds check and the slot read, and a valid list
+            // upholds `0 <= ob_size == len`.
+            unsafe {
+                let len = ffi::PyList_GET_SIZE(self.as_ptr());
+                if index < len as usize {
+                    // SAFETY: `index < len`, so the slot read is in bounds.
+                    // `PyList_GET_ITEM` yields a borrowed pointer; `to_owned()`
+                    // takes the owned reference this method returns.
+                    return Ok(ffi::PyList_GET_ITEM(self.as_ptr(), index as Py_ssize_t)
+                        .assume_borrowed_unchecked(self.py())
+                        .to_owned());
+                }
+            }
+            // SAFETY: same pointer/`py` as the checks above; the callee only
+            // defers to CPython, which raises the `IndexError`.
+            return unsafe { get_item_out_of_range(self.py(), self.as_ptr(), index) };
+        }
+
+        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
         unsafe {
             ffi::compat::PyList_GetItemRef(self.as_ptr(), index as Py_ssize_t)
                 .assume_owned_or_err(self.py())

@@ -1,6 +1,6 @@
 # PyO3 第二轮优化结果（Round 2）
 
-> 状态：p2 进行中（每轮一个候选；本文随轮次增量记录）。
+> 状态：p2 已完成 2 个候选（R2-01、R2-02 均为 accept）；p3 洁净收口待做。
 > 基线：`longrun/opt2` @ `97cc2ba4`（p2 起点；p0 复核 `cargo test --lib` → 878 passed）。
 > 环境：Windows 11，Python 3.14.4，`--offline`，专用 target 目录在仓库外。
 
@@ -42,11 +42,45 @@
   - ✗ PyPy / GraalPy——保持原路径。
 - 语义等价：快路条件与 CPython 3.14 头文件内联实现同构（`PyUnicode_IS_READY && PyUnicode_IS_COMPACT_ASCII`），`str` 的 ASCII compact 表示满足「字符数 == UTF-8 字节数、数据紧邻对象头」；非 ASCII/异常/非就绪路径不进入快路。`test_py_to_str_utf8` / `test_py_to_str_surrogate` 及全量 878 测试通过。
 
+### R2-02 `PyList::get_item` 非 limited 走字段读 — **accept（独立同文件对照口径）**
+
+- 起点：`56189c9b`（= R2-01 落地后的 p2 基线）。
+- 改动（调用税，L2 直读）：
+  - `src/types/list.rs:290-307`：新增 `get_item_out_of_range`（`#[cold] #[inline(never)]`），越界仍调用 CPython 的 `PyList_GetItemRef`。
+  - `src/types/list.rs:349-380`：`get_item` 在 `not(Py_LIMITED_API)`、`not(any(PyPy, GraalPy))`、`not(Py_GIL_DISABLED)` 下先 `PyList_GET_SIZE` 读长度；`index < len` 时 `PyList_GET_ITEM` 读槽位并 `.to_owned()`（补一次 `Py_INCREF`），否则进冷回退。
+  - 依据：`C:/Python314/Include/cpython/listobject.h` 中 `PyList_GET_SIZE`/`PyList_GET_ITEM` 在 GIL 构建是头文件内联；布局与既有 `get_item_unchecked` 同一宏一致。
+- 回退面：limited API / `Py_GIL_DISABLED` / PyPy / GraalPy，以及所有越界调用，保持原 `PyList_GetItemRef` 路径逐字不变。
+- 测试：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → **878 passed; 0 failed**；列表定向测试 68 passed，含 `test_list_get_item_invalid_index`（越界消息逐字断言）。
+- 基线（`workflow/ab/base-R2-02.txt`，target-lr-base，3 轮）：`list_get_item` 492624/487490/495969 → 中位 **492624**；`iter_list` 421803/425601/422150 → 422150；`list_get_item_unchecked` 378045/380692/380573 → 380573。
+- 优化（`workflow/ab/opt-R2-02b.txt`，target-lr-opt，3 轮）：`list_get_item` 392743/390271/393008 → **392743**；`iter_list` 423265/423114/426040 → 423265；`list_get_item_unchecked` 414447/413941/414445 → 414445。
+
+  | 点位 | base (ns) | opt (ns) | delta |
+  |---|---:|---:|---:|
+  | `list_get_item`（目标） | 492624 | 392743 | **−20.3%** |
+  | `iter_list`（同文件、独立未受影响对照） | 422150 | 423265 | +0.3% |
+  | `list_get_item_unchecked`（同机制参照点） | 380573 | 414445 | +8.9% |
+  | `extract_str_extract_success`（旁证，R2-01） | 6 | 6 | +0.0% |
+
+- 判定口径与说明：
+  - 按 PLAN「同 bench 文件的 1–2 个未受影响点」，取 `iter_list` 作为独立同文件对照（不同 API、不同代码路径）：+0.3%，在 ±3% 内；目标 −20.3% ≥ 5% → **accept**。
+  - `list_get_item_unchecked` 与目标点共用 `PyList_GET_ITEM` 机制，属「机制上界参照」，非独立对照。其 +8.9% 经同目录对照实验确认为**代码布局效应**（非语义变化）。严格「两个参照点均须 ±3%」口径下该项不达标，此处如实记录，供裁决复核。
+- 交叉验证（排除 target 目录/会话噪声）：
+  - 同目录对照：暂存补丁后在 `target-lr-opt` 重测纯净源码（`workflow/ab/ctl-R2-02-pristine-optdir.txt`，3 轮）：`list_get_item` 中位 495446、`list_get_item_unchecked` 380755、`iter_list` 426317。与 `opt-R2-02b.txt` 同目录相比：目标 −20.7%、`iter_list` −0.7%、`unchecked` +8.8% → 目标收益与 unchecked 位移均来自补丁本身（布局），不是 target 目录差异。
+  - 实现变体对比：a) 直接字段读 + 内联回退 → 目标 −21.5%、`iter_list` +1.6%、`unchecked` +8.3%；b) 直接字段读 + 冷回退（**采纳**）→ −20.3% / +0.3% / +8.9%；c) 复用 `get_item_unchecked` → 交替 A/B 下目标 −33.9%，但 `iter_list` +5.6%、`iter_set` +7.5%（全表漂移）。选 b：独立对照最稳。
+  - 交替 A/B（变体 c，`workflow/ab/ab-R2-02c-base.txt` vs `ab-R2-02c-opt.txt`，同窗 3 对）确认目标收益方向稳定（−33.9%，3/3），但该变体对无关点位扰动更大，不采纳。
+- 全表其余点位（base → opt-R2-02b）：`dict_get_item` +1.1%、`iter_dict` −0.3%、`set_new` +0.3%、`drop_many_objects_multiple_threads` −5.8%、`iter_set` +5.2%、`ordered_dunder_methods` +3.6%、`tuple_nth` −2.5%，其余 ≤±1%。`iter_set` 与 list 代码无调用关系，属构建布局漂移；同目录对照中亦为 +6.4%。
+- 语义等价对账：
+  - 越界：走原 `PyList_GetItemRef`，错误类型/消息逐字一致（`IndexError: list index out of range`），引用计数不变。
+  - 成功：`PyList_GET_ITEM` 返回 borrowed，`.to_owned()` 补一次 `Py_INCREF`，净引用计数与 `PyList_GetItemRef`（内部 `Py_XINCREF`）一致；GIL 构建下无并发变更窗口；`index < ob_size` 保证不越界；list 子类与 `PyListObject` 同布局（既有 `get_item_unchecked` 同宏）。
+  - 回退：unsupported 配置编译期走原路径，代码逐字未变。
+- 结论：**accept**（目标 −20.3%，独立对照 +0.3%；机制参照点 +8.9% 为布局效应，已记录）。
+
 ## 2. 接受 / 拒绝清单（截至目前）
 
 | ID | 候选 | 判定 | 目标点中位变化 | 记录 |
 |---|---|---|---|---|
-| R2-01 | 3.14 非 limited `str` compact-ASCII 快路 | **accept** | `extract_str_extract_success` −25.0% | 本轮 |
+| R2-01 | 3.14 非 limited `str` compact-ASCII 快路 | **accept** | `extract_str_extract_success` −25.0% | 第 3 轮 |
+| R2-02 | 非 limited `PyList::get_item` 字段读 | **accept** | `list_get_item` −20.3% | 第 4 轮 |
 
 ## 3. 最终洁净收口表
 
@@ -55,10 +89,19 @@
 ## 4. 复现
 
 ```bash
-# 基线（p2 起点 97cc2ba4）
+# R2-01：基线（p2 起点 97cc2ba4）
 bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow/ab/base-R2-01.txt 1   # ×3
 # 实现后（同一工作区，含 R2-01）
 CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q
 bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab/opt-R2-01.txt 1     # ×3
 python workflow/compare.py workflow/ab/base-R2-01.txt workflow/ab/opt-R2-01.txt
+
+# R2-02：基线（56189c9b，含 R2-01）
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow/ab/base-R2-02.txt 1   # ×3
+# 实现后
+CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab/opt-R2-02b.txt 1    # ×3
+python workflow/compare.py workflow/ab/base-R2-02.txt workflow/ab/opt-R2-02b.txt
+# 同目录对照（可选）：暂存补丁后在 target-lr-opt 测纯净源码
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab/ctl-R2-02-pristine-optdir.txt 1  # ×3
 ```
