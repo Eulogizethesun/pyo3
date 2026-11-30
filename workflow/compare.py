@@ -8,7 +8,11 @@ import re
 import statistics
 import sys
 
-LINE = re.compile(r"^r(\d+)\s+(\S+)\s+test\s+(\S+)\s+\.\.\.\s+bench:\s+(\d+)\s+ns/iter")
+# bench.sh 输出的行可能带 bench 二进制名（如 `bench_list test iter_list ...`），
+# 也可能只有 libtest 行（如 `test iter_list ...`），前缀名可选。
+LINE = re.compile(
+    r"^r(\d+)\s+(?:(\S+)\s+)?test\s+(\S+)\s+\.\.\.\s+bench:\s+(\d+)\s+ns/iter"
+)
 
 
 def load(path):
@@ -17,7 +21,7 @@ def load(path):
         for line in fh:
             m = LINE.match(line.strip())
             if m:
-                data[(m.group(2), m.group(3))].append(int(m.group(4)))
+                data[(m.group(2) or "", m.group(3))].append(int(m.group(4)))
     return data
 
 
