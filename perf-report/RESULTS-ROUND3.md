@@ -123,7 +123,65 @@
 
 ## 洁净收口
 
-（待 p2）
+- 口径（p2）：基线 = `P3_BASE` `2aed844b`，在独立工作树 `../lr-clean-base3`（detached HEAD）中构建；优化 = 当前工作区 HEAD `b1d22927`。两棵树的**源码完全一致**：`git diff --stat 2aed844b b1d22927` 只涉及 `PROGRESS3.md` 与 `perf-report/RESULTS-ROUND3.md`；`git -C ../lr-clean-base3 diff --stat -- src/ pyo3-ffi/ pyo3-benches/` 为空。因本轮 5 个候选全部 REJECT 且已回退，洁净 A/B 是一次**空对照**：任何非零点位位移都只能归因于构建布局，不能归因于补丁。
+- target 目录均为全新首次构建、互不共享：基线 `C:/myprogram/code/py03/target-lr3-clean-base`，优化 `C:/myprogram/code/py03/target-lr3-clean-opt`。
+- 基线/优化交替，成对 3 轮（b1,o1,b2,o2,b3,o3），每轮写入同一文件追加：
+
+```bash
+# 基线（在 ../lr-clean-base3 内执行，输出落回主工作区）
+(cd ../lr-clean-base3 && bash workflow/bench.sh C:/myprogram/code/py03/target-lr3-clean-base \
+   C:/myprogram/code/py03/longrun-opt/workflow/final3/base.txt 1)
+# 优化
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr3-clean-opt workflow/final3/opt.txt 1
+# 两条命令各重复 3 次
+python workflow/compare.py workflow/final3/base.txt workflow/final3/opt.txt
+git worktree remove ../lr-clean-base3
+```
+
+- 产物：`workflow/final3/base.txt`、`workflow/final3/opt.txt`，各 54 行；`compare.py` 解析 18 点位 × 3/3 轮（不提交）。
+
+| 点位 | 分组 | base (ns) | opt (ns) | delta |
+|---|---|---:|---:|---:|
+| `iter_list` | list | 427612 | 422583 | −1.2% |
+| `list_get_item` | list | 380435 | 394281 | +3.6% |
+| `list_get_item_unchecked` | list | 380444 | 414312 | **+8.9%** |
+| `iter_dict` | dict | 1347249 | 1354168 | +0.5% |
+| `dict_get_item` | dict | 1865498 | 1863377 | −0.1% |
+| `iter_set` | set | 1303885 | 1304961 | +0.1% |
+| `set_new` | set | 2456689 | 2473424 | +0.7% |
+| `extract_str_extract_success` | extract | 6 | 6 | +0.0%（亚 5 ns，噪声） |
+| `extract_int_extract_success` | extract | 4 | 4 | +0.0%（亚 5 ns，噪声） |
+| `decimal_via_extract` | extract | 70 | 71 | +1.4%（亚 100 ns） |
+| `extract_bigint_small` | extract | 15 | 15 | +0.0% |
+| `identify_object_type` | type/ordered | 484 | 488 | +0.8% |
+| `ordered_dunder_methods` | type/ordered | 29 | 29 | +0.0%（亚 30 ns，噪声） |
+| `ordered_richcmp` | type/ordered | 30 | 30 | +0.0%（亚 30 ns，噪声） |
+| `drop_many_objects_multiple_threads` | lifecycle | 7468 | 7706 | +3.2% |
+| `tuple_into_pyobject` | tuple | 52 | 52 | +0.0% |
+| `tuple_nth` | tuple | 392 | 385 | −1.8% |
+| `tuple_nth_back` | tuple | 384 | 385 | +0.3% |
+
+**分组几何平均**（几何平均 = `exp(mean(ln(opt/base))) − 1`，每点取 3 轮中位数）：
+
+| 分组 | 点位数 | 几何平均 delta | 点位明细 |
+|---|---:|---:|---|
+| list | 3 | **+3.71%** | `iter_list` −1.2%、`list_get_item` +3.6%、`list_get_item_unchecked` +8.9% |
+| dict | 2 | +0.20% | `iter_dict` +0.5%、`dict_get_item` −0.1% |
+| set | 2 | +0.38% | `iter_set` +0.1%、`set_new` +0.7% |
+| extract | 4 | +0.36% | `decimal_via_extract` +1.4%，其余三点 ±0.0% |
+| type / ordered | 3 | +0.27% | `identify_object_type` +0.8%，`ordered_*` ±0.0% |
+| lifecycle | 1 | +3.19% | `drop_many_objects_multiple_threads` +3.2% |
+| tuple | 3 | −0.51% | `tuple_into_pyobject` ±0.0%、`tuple_nth` −1.8%、`tuple_nth_back` +0.3% |
+| **全部 18 点** | 18 | **+0.89%** | 无 ≥5% 改善点；唯一超 ±5% 的点是 `list_get_item_unchecked` +8.9% |
+
+**读数说明（如实记录）**
+
+- 本轮**无接受项**，洁净 A/B 的两棵树源码相同，因此不存在任何可归因于补丁的收益；全表几何平均 +0.89% 是构建布局/噪声本底。
+- `list_get_item_unchecked` +8.9% 不是补丁效应：base 三次采样 384414/380444/378285、opt 414312/410581/417802，两目录内各自紧致、跨目录分离，符合确定性布局位移的特征。同一源码（`2aed844b`）在不同构建目录的读数差同样量级：p0 的 `target-lr-base` 中位 415430（`workflow3/baseline/head.txt`），本次全新 `target-lr3-clean-base` 为 380444（**−8.4%**）；即同一源码换目录即可摆动约 8%，与本次对向位移同阶。
+- `drop_many_objects_multiple_threads` +3.2% 同样是空对照噪声：同一源码在 p0 `target-lr-base` 为 8069，本次全新基线目录 7468（**−7.4%**）；两棵同源树的 +3.2% 落在该点历史摆动内（R2-04/R2-05/R2-10 分别记录到同一二进制 7.2% 摆动、±10% 以上布局漂移）。
+- 其余 15 点全部在 ±3.6% 内，dict/set/extract/type 分组几何平均均 ≤±0.4%，说明全新目录下除 list 组与 lifecycle 点外布局稳定。
+- 结论：洁净收口复现了「本轮无接受项」——与 p1 一致，不产生新的接受/拒绝结论；前述各候选的拒绝判定不因洁净重建而改变。
+- 收尾：独立工作树已删除（`git worktree remove ../lr-clean-base3`），工作区源码树与 `2aed844b` 一致。
 
 ## 汇总
 
