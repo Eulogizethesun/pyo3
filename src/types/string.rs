@@ -354,13 +354,22 @@ impl<'a> Borrowed<'a, '_, PyString> {
         // avoids one cross-DSO call without changing semantics.
         //
         // Everything else (non-ASCII, legacy/non-compact storage, not-yet-ready
-        // objects, limited API, GraalPy/PyPy, Python 3.14 where the accessors are
-        // out-of-line functions again) keeps using `PyUnicode_AsUTF8AndSize`.
-        #[cfg(all(not(Py_LIMITED_API), not(GraalPy), not(PyPy), not(Py_3_14)))]
+        // objects, limited API, GraalPy/PyPy, Python 3.14 free-threaded where the
+        // `state` bitfield layout differs) keeps using `PyUnicode_AsUTF8AndSize`.
+        //
+        // On Python 3.14's default (GIL) build the `state` bitfield layout is the
+        // same as 3.12/3.13 and the accessor macros are still inline, so the fast
+        // path applies there too.
+        #[cfg(all(
+            not(Py_LIMITED_API),
+            not(GraalPy),
+            not(PyPy),
+            not(all(Py_3_14, Py_GIL_DISABLED))
+        ))]
         if unsafe { ffi::PyUnicode_IS_READY(ptr) != 0 && ffi::PyUnicode_IS_COMPACT_ASCII(ptr) != 0 }
         {
             let size = unsafe { ffi::PyUnicode_GET_LENGTH(ptr) } as usize;
-            let data = unsafe { ffi::PyUnicode_DATA(ptr) }.cast::<u8>();
+            let data = unsafe { ffi::_PyUnicode_COMPACT_DATA(ptr) }.cast::<u8>();
             return Ok(unsafe {
                 std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, size))
             });
