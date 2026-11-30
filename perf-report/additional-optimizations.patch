@@ -1,0 +1,694 @@
+diff --git a/pyo3-ffi/src/object.rs b/pyo3-ffi/src/object.rs
+index ddeabb9b..8ad6ca42 100644
+--- a/pyo3-ffi/src/object.rs
++++ b/pyo3-ffi/src/object.rs
+@@ -204,7 +204,7 @@ extern "C" {
+ }
+ 
+ #[inline]
+-#[cfg(not(Py_3_14))]
++#[cfg(any(not(Py_3_14), not(Py_LIMITED_API)))]
+ pub unsafe fn Py_TYPE(ob: *mut PyObject) -> *mut PyTypeObject {
+     #[cfg(not(GraalPy))]
+     return (*ob).ob_type;
+@@ -213,7 +213,7 @@ pub unsafe fn Py_TYPE(ob: *mut PyObject) -> *mut PyTypeObject {
+ }
+ 
+ #[cfg_attr(windows, link(name = "pythonXY"))]
+-#[cfg(Py_3_14)]
++#[cfg(all(Py_3_14, Py_LIMITED_API))]
+ extern "C" {
+     #[cfg_attr(PyPy, link_name = "PyPy_TYPE")]
+     pub fn Py_TYPE(ob: *mut PyObject) -> *mut PyTypeObject;
+diff --git a/src/conversions/num_bigint.rs b/src/conversions/num_bigint.rs
+index 38945cd8..b3f12606 100644
+--- a/src/conversions/num_bigint.rs
++++ b/src/conversions/num_bigint.rs
+@@ -139,6 +139,18 @@ impl<'py> FromPyObject<'_, 'py> for BigInt {
+         };
+         #[cfg(not(Py_LIMITED_API))]
+         {
++            // Fast path: values which fit in a C long long are built directly,
++            // skipping the bit-count + byte-array + sign conversion.
++            let mut overflow: std::ffi::c_int = 0;
++            let value =
++                unsafe { crate::ffi::PyLong_AsLongLongAndOverflow(num.as_ptr(), &mut overflow) };
++            if overflow == 0 {
++                if unsafe { crate::ffi::PyErr_Occurred() }.is_null() {
++                    return Ok(BigInt::from(value));
++                }
++                return Err(PyErr::take(num.py())
++                    .expect("PyLong_AsLongAndOverflow set an error"));
++            }
+             let mut buffer = int_to_u32_vec::<true>(&num)?;
+             let sign = if buffer.last().copied().is_some_and(|last| last >> 31 != 0) {
+                 // BigInt::new takes an unsigned array, so need to convert from two's complement
+@@ -188,6 +200,15 @@ impl<'py> FromPyObject<'_, 'py> for BigUint {
+         };
+         #[cfg(not(Py_LIMITED_API))]
+         {
++            // Fast path: non-negative values which fit in a C long long are
++            // built directly. Negative or larger values keep the original
++            // path (and its error semantics).
++            let mut overflow: std::ffi::c_int = 0;
++            let value =
++                unsafe { crate::ffi::PyLong_AsLongLongAndOverflow(num.as_ptr(), &mut overflow) };
++            if overflow == 0 && value >= 0 {
++                return Ok(BigUint::from(value as u64));
++            }
+             let buffer = int_to_u32_vec::<false>(&num)?;
+             Ok(BigUint::new(buffer))
+         }
+diff --git a/src/conversions/rust_decimal.rs b/src/conversions/rust_decimal.rs
+index 0abe6e58..0080a609 100644
+--- a/src/conversions/rust_decimal.rs
++++ b/src/conversions/rust_decimal.rs
+@@ -64,9 +64,19 @@ impl FromPyObject<'_, '_> for Decimal {
+ 
+     fn extract(obj: Borrowed<'_, '_, PyAny>) -> Result<Self, Self::Error> {
+         // use the string representation to not be lossy
+-        if let Ok(val) = obj.extract() {
+-            Ok(Decimal::new(val, 0))
+-        } else {
++        //
++        // Only try the integer fast path when the object can actually be
++        // index-converted: `decimal.Decimal` has no `__index__`, so probing it
++        // would make CPython construct (and pyo3 immediately discard) a
++        // `TypeError` on every successful extraction.
++        let can_be_int = obj.cast::<crate::types::PyInt>().is_ok()
++            || !unsafe { crate::conversions::std::num::is_not_indexable(obj.as_ptr()) };
++        if can_be_int {
++            if let Ok(val) = obj.extract() {
++                return Ok(Decimal::new(val, 0));
++            }
++        }
++        {
+             let py_str = &obj.str()?;
+             let rs_str = &py_str.to_cow()?;
+             Decimal::from_str(rs_str).or_else(|_| {
+diff --git a/src/conversions/std/num.rs b/src/conversions/std/num.rs
+index 16076f11..a9ad38a8 100644
+--- a/src/conversions/std/num.rs
++++ b/src/conversions/std/num.rs
+@@ -30,6 +30,7 @@ macro_rules! int_fits_larger_int {
+             #[cfg(feature = "experimental-inspect")]
+             const OUTPUT_TYPE: PyStaticExpr = <$larger_type>::OUTPUT_TYPE;
+ 
++            #[inline]
+             fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+                 (self as $larger_type).into_pyobject(py)
+             }
+@@ -134,6 +135,7 @@ macro_rules! int_convert_u64_or_i64 {
+             #[cfg(feature = "experimental-inspect")]
+             const OUTPUT_TYPE: PyStaticExpr = PyInt::TYPE_HINT;
+ 
++            #[inline]
+             fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+                 unsafe {
+                     Ok($pylong_from_ll_or_ull(self)
+@@ -188,6 +190,7 @@ macro_rules! int_fits_c_long {
+             #[cfg(feature = "experimental-inspect")]
+             const OUTPUT_TYPE: PyStaticExpr = PyInt::TYPE_HINT;
+ 
++            #[inline]
+             fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+                 unsafe {
+                     Ok(ffi::PyLong_FromLong(self as c_long)
+@@ -249,6 +252,7 @@ impl<'py> IntoPyObject<'py> for u8 {
+     #[cfg(feature = "experimental-inspect")]
+     const OUTPUT_TYPE: PyStaticExpr = PyInt::TYPE_HINT;
+ 
++    #[inline]
+     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+         unsafe {
+             Ok(ffi::PyLong_FromLong(self as c_long)
+@@ -446,6 +450,7 @@ mod fast_128bit_int_conversion {
+                 #[cfg(feature = "experimental-inspect")]
+                 const OUTPUT_TYPE: PyStaticExpr = PyInt::TYPE_HINT;
+ 
++                #[inline]
+                 fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+                     #[cfg(Py_3_13)]
+                     {
+@@ -695,7 +700,7 @@ fn err_if_invalid_value<T: PartialEq>(
+ /// functions) so that the check fully inlines into the extraction fast path.
+ #[cfg(not(any(Py_LIMITED_API, GraalPy, PyPy, Py_GIL_DISABLED)))]
+ #[inline(always)]
+-unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
++pub(crate) unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
+     unsafe {
+         let ty = (*obj).ob_type;
+         ((*ty).tp_flags & ffi::Py_TPFLAGS_LONG_SUBCLASS) == 0
+@@ -709,7 +714,7 @@ unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
+ // the FFI check because `tp_flags` is atomic there.
+ #[cfg(any(Py_LIMITED_API, GraalPy, PyPy, Py_GIL_DISABLED))]
+ #[inline(always)]
+-unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
++pub(crate) unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
+     // `PyIndex_Check` is declared for the limited API (3.8+) and PyPy; for
+     // abi3-py37 (limited API below 3.8) it is not available, so conservatively
+     // assume the object might be indexable and run the original conversion
+diff --git a/src/fmt.rs b/src/fmt.rs
+index 2b555418..50a0fa90 100644
+--- a/src/fmt.rs
++++ b/src/fmt.rs
+@@ -38,16 +38,21 @@ use {
+ #[macro_export]
+ macro_rules! py_format {
+     ($py: expr, $($arg:tt)*) => {{
+-        if let Some(static_string) = format_args!($($arg)*).as_str() {
+-            static INTERNED: $crate::sync::PyOnceLock<$crate::Py<$crate::types::PyString>> = $crate::sync::PyOnceLock::new();
+-            Ok(
+-                INTERNED
+-                .get_or_init($py, || $crate::types::PyString::intern($py, static_string).unbind())
+-                .bind($py)
+-                .to_owned()
+-            )
+-        } else {
+-            $crate::types::PyString::from_fmt($py, format_args!($($arg)*))
++        // Bind the `Arguments` once: `format_args!` evaluates its arguments, so
++        // expanding it twice would evaluate every argument expression twice.
++        match format_args!($($arg)*) {
++            args => match args.as_str() {
++                Some(static_string) => {
++                    static INTERNED: $crate::sync::PyOnceLock<$crate::Py<$crate::types::PyString>> = $crate::sync::PyOnceLock::new();
++                    Ok(
++                        INTERNED
++                        .get_or_init($py, || $crate::types::PyString::intern($py, static_string).unbind())
++                        .bind($py)
++                        .to_owned()
++                    )
++                }
++                None => $crate::types::PyString::from_fmt($py, args),
++            },
+         }
+     }}
+ }
+diff --git a/src/internal/state.rs b/src/internal/state.rs
+index 98cf4898..d6df2999 100644
+--- a/src/internal/state.rs
++++ b/src/internal/state.rs
+@@ -291,6 +291,20 @@ impl ReferencePool {
+         }
+         count
+     }
++
++    /// Returns an empty batch's allocation to the pool, so that it is reused by
++    /// the next flush instead of allocating a fresh `Vec` every drain/flush
++    /// cycle (and freeing the one swapped out by `swap_pending_decrefs`).
++    fn restore_spare(&self, batch: PyObjVec) {
++        if batch.capacity() == 0 {
++            return;
++        }
++        debug_assert!(batch.is_empty());
++        let mut pending_decrefs = self.pending_decrefs.lock().unwrap();
++        if pending_decrefs.is_empty() {
++            *pending_decrefs = batch;
++        }
++    }
+ }
+ 
+ #[cfg(not(pyo3_disable_reference_pool))]
+@@ -352,6 +366,12 @@ fn drop_deferred_references(_py: Python<'_>) {
+                 for ptr in batch.drain(..) {
+                     unsafe { ffi::Py_DECREF(ptr.as_ptr()) };
+                 }
++                if !took_from_tls {
++                    // The batch came from the pool (the probe found our TLS
++                    // buffer empty): give the allocation back so the pool does
++                    // not have to allocate again on its next flush.
++                    pool.restore_spare(mem::take(&mut batch));
++                }
+             }
+         }
+ 
+diff --git a/src/types/any.rs b/src/types/any.rs
+index 3438f1c2..b0d82ffc 100644
+--- a/src/types/any.rs
++++ b/src/types/any.rs
+@@ -1367,7 +1367,18 @@ impl<'py> PyAnyMethods<'py> for Bound<'py, PyAny> {
+     }
+ 
+     fn is_truthy(&self) -> PyResult<bool> {
+-        let v = unsafe { ffi::PyObject_IsTrue(self.as_ptr()) };
++        // Fast path: the singletons are overwhelmingly common comparison
++        // results, and `PyObject_IsTrue` maps them to constants.
++        let ptr = self.as_ptr();
++        unsafe {
++            if ptr == ffi::Py_True() {
++                return Ok(true);
++            }
++            if ptr == ffi::Py_False() || ptr == ffi::Py_None() {
++                return Ok(false);
++            }
++        }
++        let v = unsafe { ffi::PyObject_IsTrue(ptr) };
+         err::error_on_minusone(self.py(), v)?;
+         Ok(v != 0)
+     }
+diff --git a/src/types/bytes.rs b/src/types/bytes.rs
+index c48e6acf..6cf35a71 100644
+--- a/src/types/bytes.rs
++++ b/src/types/bytes.rs
+@@ -56,6 +56,7 @@ impl PyBytes {
+     /// The bytestring is initialized by copying the data from the `&[u8]`.
+     ///
+     /// Panics if out of memory.
++    #[inline]
+     pub fn new<'p>(py: Python<'p>, s: &[u8]) -> Bound<'p, PyBytes> {
+         let ptr = s.as_ptr().cast();
+         let len = s.len() as ffi::Py_ssize_t;
+@@ -99,6 +100,9 @@ impl PyBytes {
+             let pyptr = ffi::PyBytes_FromStringAndSize(std::ptr::null(), len as ffi::Py_ssize_t);
+             // Check for an allocation error and return it
+             let pybytes = pyptr.assume_owned_or_err(py)?.cast_into_unchecked();
++            #[cfg(not(any(Py_LIMITED_API, PyPy, GraalPy)))]
++            let buffer: *mut u8 = ffi::PyBytes_AS_STRING(pyptr) as *mut u8;
++            #[cfg(any(Py_LIMITED_API, PyPy, GraalPy))]
+             let buffer: *mut u8 = ffi::PyBytes_AsString(pyptr).cast();
+             debug_assert!(!buffer.is_null());
+             // Zero-initialise the uninitialised bytestring
+@@ -190,6 +194,7 @@ impl<'py> PyBytesMethods<'py> for Bound<'py, PyBytes> {
+ impl<'a> Borrowed<'a, '_, PyBytes> {
+     /// Gets the Python string as a byte slice.
+     #[allow(clippy::wrong_self_convention)]
++    #[inline]
+     pub(crate) fn as_bytes(self) -> &'a [u8] {
+         unsafe {
+             #[cfg(not(Py_LIMITED_API))]
+diff --git a/src/types/dict.rs b/src/types/dict.rs
+index 49eb7b36..117c2d94 100644
+--- a/src/types/dict.rs
++++ b/src/types/dict.rs
+@@ -300,6 +300,7 @@ impl<'py> PyDictMethods<'py> for Bound<'py, PyDict> {
+         unsafe { ffi::PyDict_Clear(self.as_ptr()) }
+     }
+ 
++    #[inline]
+     fn len(&self) -> usize {
+         dict_len(self) as usize
+     }
+@@ -484,6 +485,7 @@ impl<'a, 'py> Borrowed<'a, 'py, PyDict> {
+     }
+ }
+ 
++#[inline]
+ fn dict_len(dict: &Bound<'_, PyDict>) -> Py_ssize_t {
+     #[cfg(any(not(Py_3_8), PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
+     unsafe {
+diff --git a/src/types/frozenset.rs b/src/types/frozenset.rs
+index 0e289910..9c4cfcf1 100644
+--- a/src/types/frozenset.rs
++++ b/src/types/frozenset.rs
+@@ -137,7 +137,16 @@ pub trait PyFrozenSetMethods<'py>: crate::sealed::Sealed {
+ impl<'py> PyFrozenSetMethods<'py> for Bound<'py, PyFrozenSet> {
+     #[inline]
+     fn len(&self) -> usize {
+-        unsafe { ffi::PySet_Size(self.as_ptr()) as usize }
++        unsafe {
++            #[cfg(all(not(any(PyPy, GraalPy)), not(Py_LIMITED_API), not(Py_GIL_DISABLED)))]
++            {
++                ffi::PySet_GET_SIZE(self.as_ptr()) as usize
++            }
++            #[cfg(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
++            {
++                ffi::PySet_Size(self.as_ptr()) as usize
++            }
++        }
+     }
+ 
+     fn contains<K>(&self, key: K) -> PyResult<bool>
+@@ -188,11 +197,42 @@ impl<'py> IntoIterator for &Bound<'py, PyFrozenSet> {
+ }
+ 
+ /// PyO3 implementation of an iterator for a Python `frozenset` object.
+-pub struct BoundFrozenSetIterator<'py>(Bound<'py, PyIterator>);
++///
++/// On CPython without the limited API this walks the set's table directly via
++/// `_PySet_NextEntry` (no Python iterator object is allocated); otherwise it
++/// forwards to a `PyIterator`.
++pub struct BoundFrozenSetIterator<'py> {
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    set: Bound<'py, PyFrozenSet>,
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    pos: ffi::Py_ssize_t,
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    remaining: ffi::Py_ssize_t,
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    done: bool,
++    #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++    inner: Bound<'py, PyIterator>,
++}
+ 
+ impl<'py> BoundFrozenSetIterator<'py> {
+     pub(super) fn new(set: Bound<'py, PyFrozenSet>) -> Self {
+-        Self(PyIterator::from_object(&set).expect("frozenset should always be iterable"))
++        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++        unsafe {
++            let used = ffi::PySet_GET_SIZE(set.as_ptr());
++            Self {
++                set,
++                pos: 0,
++                remaining: used,
++                done: false,
++            }
++        }
++        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++        {
++            Self {
++                inner: PyIterator::from_object(&set)
++                    .expect("frozenset should always be iterable"),
++            }
++        }
+     }
+ }
+ 
+@@ -201,9 +241,36 @@ impl<'py> Iterator for BoundFrozenSetIterator<'py> {
+ 
+     /// Advances the iterator and returns the next value.
+     fn next(&mut self) -> Option<Self::Item> {
+-        self.0
+-            .next()
+-            .map(|result| result.expect("frozenset iteration should be infallible"))
++        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++        {
++            if self.done {
++                return None;
++            }
++            let py = self.set.py();
++            unsafe {
++                let mut key: *mut ffi::PyObject = std::ptr::null_mut();
++                let mut hash: ffi::Py_hash_t = 0;
++                if ffi::_PySet_NextEntry(
++                    self.set.as_ptr(),
++                    &mut self.pos,
++                    &mut key,
++                    &mut hash,
++                ) == 0
++                {
++                    self.done = true;
++                    self.remaining = 0;
++                    return None;
++                }
++                self.remaining -= 1;
++                return Some(key.assume_borrowed_unchecked(py).to_owned());
++            }
++        }
++        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++        {
++            self.inner
++                .next()
++                .map(|result| result.expect("frozenset iteration should be infallible"))
++        }
+     }
+ 
+     fn size_hint(&self) -> (usize, Option<usize>) {
+@@ -222,7 +289,14 @@ impl<'py> Iterator for BoundFrozenSetIterator<'py> {
+ 
+ impl ExactSizeIterator for BoundFrozenSetIterator<'_> {
+     fn len(&self) -> usize {
+-        self.0.size_hint().0
++        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++        {
++            self.remaining.max(0) as usize
++        }
++        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++        {
++            self.inner.size_hint().0
++        }
+     }
+ }
+ 
+diff --git a/src/types/iterator.rs b/src/types/iterator.rs
+index 817c1ac0..742a2de0 100644
+--- a/src/types/iterator.rs
++++ b/src/types/iterator.rs
+@@ -104,6 +104,7 @@ impl<'py> Iterator for Bound<'py, PyIterator> {
+     /// If an exception occurs, returns `Some(Err(..))`.
+     /// Further `next()` calls after an exception occurs are likely
+     /// to repeatedly result in the same exception.
++    #[inline]
+     fn next(&mut self) -> Option<Self::Item> {
+         let py = self.py();
+         let mut item = std::ptr::null_mut();
+diff --git a/src/types/list.rs b/src/types/list.rs
+index 288d53dd..3deaf4f3 100644
+--- a/src/types/list.rs
++++ b/src/types/list.rs
+@@ -289,6 +289,7 @@ pub trait PyListMethods<'py>: crate::sealed::Sealed {
+ 
+ impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
+     /// Returns the length of the list.
++    #[inline]
+     fn len(&self) -> usize {
+         unsafe {
+             #[cfg(not(Py_LIMITED_API))]
+@@ -326,6 +327,7 @@ impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
+     ///     assert_eq!(obj.unwrap().extract::<i32>().unwrap(), 2);
+     /// });
+     /// ```
++    #[inline]
+     fn get_item(&self, index: usize) -> PyResult<Bound<'py, PyAny>> {
+         unsafe {
+             ffi::compat::PyList_GetItemRef(self.as_ptr(), index as Py_ssize_t)
+@@ -475,10 +477,12 @@ impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
+     }
+ 
+     /// Returns an iterator over this list's items.
++    #[inline]
+     fn iter(&self) -> BoundListIterator<'py> {
+         BoundListIterator::new(self.clone())
+     }
+ 
++    #[inline]
+     fn iter_extract<T>(&self) -> ExtractingListIterator<'py, T>
+     where
+         T: FastExtract + FromPyObjectOwned<'py>,
+diff --git a/src/types/mod.rs b/src/types/mod.rs
+index 9825d02e..e2d5cb84 100644
+--- a/src/types/mod.rs
++++ b/src/types/mod.rs
+@@ -197,12 +197,13 @@ macro_rules! pyobject_native_type_info(
+                     // so this is an optimization with identical semantics; the
+                     // check function remains the authority for subtypes.
+                     //
+-                    // Gated to Python < 3.14, where `Py_TYPE` is an inline field
+-                    // read; from 3.14 it is an out-of-line call and the extra
+-                    // comparison would only add cost. `TYPE_OBJECT_IS_STATIC` is
+-                    // false for heap-imported type objects (e.g. PyPy/GraalPy or
+-                    // lazily-imported ABCs), for which this branch folds away.
+-                    #[cfg(not(Py_3_14))]
++                    // `Py_TYPE` is an inline field read except on the 3.14+
++                    // limited API, where it is an out-of-line call; there the
++                    // extra comparison would only add cost.
++                    // `TYPE_OBJECT_IS_STATIC` is false for heap-imported type
++                    // objects (e.g. PyPy/GraalPy or lazily-imported ABCs), for
++                    // which this branch folds away.
++                    #[cfg(any(not(Py_3_14), not(Py_LIMITED_API)))]
+                     if <Self as $crate::type_object::PyTypeInfo>::TYPE_OBJECT_IS_STATIC {
+                         // SAFETY: `obj.as_ptr()` is a valid `PyObject` pointer and,
+                         // for static type objects, `type_object_raw` yields the
+diff --git a/src/types/set.rs b/src/types/set.rs
+index 7ad5376d..ecc5d5f3 100644
+--- a/src/types/set.rs
++++ b/src/types/set.rs
+@@ -125,7 +125,16 @@ impl<'py> PySetMethods<'py> for Bound<'py, PySet> {
+ 
+     #[inline]
+     fn len(&self) -> usize {
+-        unsafe { ffi::PySet_Size(self.as_ptr()) as usize }
++        unsafe {
++            #[cfg(all(not(any(PyPy, GraalPy)), not(Py_LIMITED_API), not(Py_GIL_DISABLED)))]
++            {
++                ffi::PySet_GET_SIZE(self.as_ptr()) as usize
++            }
++            #[cfg(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
++            {
++                ffi::PySet_Size(self.as_ptr()) as usize
++            }
++        }
+     }
+ 
+     fn contains<K>(&self, key: K) -> PyResult<bool>
+@@ -222,11 +231,44 @@ impl<'py> IntoIterator for &Bound<'py, PySet> {
+ }
+ 
+ /// PyO3 implementation of an iterator for a Python `set` object.
+-pub struct BoundSetIterator<'py>(Bound<'py, PyIterator>);
++///
++/// On CPython without the limited API this walks the set's table directly via
++/// `_PySet_NextEntry` (no Python iterator object is allocated); otherwise it
++/// forwards to a `PyIterator`.
++pub struct BoundSetIterator<'py> {
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    set: Bound<'py, PySet>,
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    pos: ffi::Py_ssize_t,
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    remaining: ffi::Py_ssize_t,
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    used: ffi::Py_ssize_t,
++    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++    done: bool,
++    #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++    inner: Bound<'py, PyIterator>,
++}
+ 
+ impl<'py> BoundSetIterator<'py> {
+     pub(super) fn new(set: Bound<'py, PySet>) -> Self {
+-        Self(PyIterator::from_object(&set).expect("set should always be iterable"))
++        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++        unsafe {
++            let used = ffi::PySet_GET_SIZE(set.as_ptr());
++            Self {
++                set,
++                pos: 0,
++                remaining: used,
++                used,
++                done: false,
++            }
++        }
++        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++        {
++            Self {
++                inner: PyIterator::from_object(&set).expect("set should always be iterable"),
++            }
++        }
+     }
+ }
+ 
+@@ -235,9 +277,49 @@ impl<'py> Iterator for BoundSetIterator<'py> {
+ 
+     /// Advances the iterator and returns the next value.
+     fn next(&mut self) -> Option<Self::Item> {
+-        self.0
+-            .next()
+-            .map(|result| result.expect("set iteration should be infallible"))
++        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++        {
++            if self.done {
++                return None;
++            }
++            let py = self.set.py();
++            unsafe {
++                // Same guard as CPython's set iterator: the set may not change
++                // size during iteration.
++                let current = ffi::PySet_GET_SIZE(self.set.as_ptr());
++                if current != self.used {
++                    self.used = -1;
++                    self.remaining = 0;
++                    self.done = true;
++                    let err = crate::exceptions::PyRuntimeError::new_err(
++                        "Set changed size during iteration",
++                    );
++                    Err::<Bound<'py, PyAny>, _>(err)
++                        .expect("set iteration should be infallible");
++                }
++                let mut key: *mut ffi::PyObject = std::ptr::null_mut();
++                let mut hash: ffi::Py_hash_t = 0;
++                if ffi::_PySet_NextEntry(
++                    self.set.as_ptr(),
++                    &mut self.pos,
++                    &mut key,
++                    &mut hash,
++                ) == 0
++                {
++                    self.done = true;
++                    self.remaining = 0;
++                    return None;
++                }
++                self.remaining -= 1;
++                return Some(key.assume_borrowed_unchecked(py).to_owned());
++            }
++        }
++        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++        {
++            self.inner
++                .next()
++                .map(|result| result.expect("set iteration should be infallible"))
++        }
+     }
+ 
+     fn size_hint(&self) -> (usize, Option<usize>) {
+@@ -256,7 +338,14 @@ impl<'py> Iterator for BoundSetIterator<'py> {
+ 
+ impl ExactSizeIterator for BoundSetIterator<'_> {
+     fn len(&self) -> usize {
+-        self.0.size_hint().0
++        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
++        {
++            self.remaining.max(0) as usize
++        }
++        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
++        {
++            self.inner.size_hint().0
++        }
+     }
+ }
+ 
+diff --git a/src/types/string.rs b/src/types/string.rs
+index 48237504..e3d6e136 100644
+--- a/src/types/string.rs
++++ b/src/types/string.rs
+@@ -158,6 +158,7 @@ impl PyString {
+     /// Creates a new Python string object.
+     ///
+     /// Panics if out of memory.
++    #[inline]
+     pub fn new<'py>(py: Python<'py>, s: &str) -> Bound<'py, PyString> {
+         let ptr = s.as_ptr().cast();
+         let len = s.len() as ffi::Py_ssize_t;
+@@ -311,14 +312,17 @@ pub trait PyStringMethods<'py>: crate::sealed::Sealed {
+ 
+ impl<'py> PyStringMethods<'py> for Bound<'py, PyString> {
+     #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
++    #[inline]
+     fn to_str(&self) -> PyResult<&str> {
+         self.as_borrowed().to_str()
+     }
+ 
++    #[inline]
+     fn to_cow(&self) -> PyResult<Cow<'_, str>> {
+         self.as_borrowed().to_cow()
+     }
+ 
++    #[inline]
+     fn to_string_lossy(&self) -> Cow<'_, str> {
+         self.as_borrowed().to_string_lossy()
+     }
+@@ -339,6 +343,7 @@ impl<'py> PyStringMethods<'py> for Bound<'py, PyString> {
+ 
+ impl<'a> Borrowed<'a, '_, PyString> {
+     #[cfg(any(Py_3_10, not(Py_LIMITED_API)))]
++    #[inline]
+     pub(crate) fn to_str(self) -> PyResult<&'a str> {
+         let ptr = self.as_ptr();
+ 
+@@ -373,6 +378,7 @@ impl<'a> Borrowed<'a, '_, PyString> {
+         }
+     }
+ 
++    #[inline]
+     pub(crate) fn to_cow(self) -> PyResult<Cow<'a, str>> {
+         // TODO: this method can probably be deprecated once Python 3.9 support is dropped,
+         // because all versions then support the more efficient `to_str`.
+@@ -390,6 +396,7 @@ impl<'a> Borrowed<'a, '_, PyString> {
+         }
+     }
+ 
++    #[inline]
+     fn to_string_lossy(self) -> Cow<'a, str> {
+         let ptr = self.as_ptr();
+         let py = self.py();
+diff --git a/src/types/tuple.rs b/src/types/tuple.rs
+index bed2d164..e18f900a 100644
+--- a/src/types/tuple.rs
++++ b/src/types/tuple.rs
+@@ -217,6 +217,7 @@ pub trait PyTupleMethods<'py>: crate::sealed::Sealed {
+ }
+ 
+ impl<'py> PyTupleMethods<'py> for Bound<'py, PyTuple> {
++    #[inline]
+     fn len(&self) -> usize {
+         unsafe {
+             #[cfg(not(any(Py_LIMITED_API, PyPy, GraalPy)))]

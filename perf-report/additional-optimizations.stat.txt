@@ -1,0 +1,17 @@
+ pyo3-ffi/src/object.rs          |   4 +-
+ src/conversions/num_bigint.rs   |  21 ++++++++
+ src/conversions/rust_decimal.rs |  16 +++++--
+ src/conversions/std/num.rs      |   9 +++-
+ src/fmt.rs                      |  25 ++++++----
+ src/internal/state.rs           |  20 ++++++++
+ src/types/any.rs                |  13 ++++-
+ src/types/bytes.rs              |   5 ++
+ src/types/dict.rs               |   2 +
+ src/types/frozenset.rs          |  88 +++++++++++++++++++++++++++++++---
+ src/types/iterator.rs           |   1 +
+ src/types/list.rs               |   4 ++
+ src/types/mod.rs                |  13 ++---
+ src/types/set.rs                | 103 +++++++++++++++++++++++++++++++++++++---
+ src/types/string.rs             |   7 +++
+ src/types/tuple.rs              |   1 +
+ 16 files changed, 294 insertions(+), 38 deletions(-)
