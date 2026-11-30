@@ -1,14 +1,14 @@
 # PROGRESS3
 
 - plan: `PLAN3.md`
-- Updated: 2026-11-30T19:52:38Z
+- Updated: 2026-11-30T20:43:34Z
 
 ## Phases
 
 | Phase | 名称 | Wave | 状态 | 验证结果 | 备注 |
 |---|---|---|---|---|---|
 | p0 | 基线确认 | W0 | done | `CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed; 0 failed；`workflow3/baseline/head.txt` 18 点位 × 3 轮 = 54 行；`compare.py` 解析 18 点 × 3/3 | P3_BASE = `2aed844b` |
-| p1 | 候选判定 | W1 | in-progress | | R2-03 已判 REJECT（+17.7%）；R2-04/05/09/10 待判 |
+| p1 | 候选判定 | W1 | in-progress | | R2-03/R2-04 已判 REJECT；R2-05/09/10 待判 |
 | p2 | 洁净收口 | W2 | pending | | 独立工作树 + 全新 target |
 | p3 | 收尾 | W3 | pending | | campaign-done3 |
 
@@ -18,7 +18,8 @@
 |---|---|---|---|---|
 | 1 | p0：测试 + 基线 | done | `CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed（含 `pyo3_runtime.PanicException: new panic` 预期输出）；`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow3/baseline/head.txt 1` × 3 次追加 → 54 行（18 点位 × 3 轮），`python workflow/compare.py workflow3/baseline/head.txt workflow3/baseline/head.txt` → 18 点 × 3/3、delta 全 +0.0%；P3_BASE = `2aed844b`（`2aed844b0e27c374a23dd38961993fa5ded7c6e7`） | p1：取 R2-03 |
 | 2 | p1：R2-03 候选判定 | done | 实现（`PyList` 预收集 + 一次 `PySet_New`）后：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 879 passed；A/B `workflow/ab3/base-R2-03.txt` / `opt-R2-03.txt` 各 54 行（18 点 × 3 轮），`python workflow/compare.py ...` → `set_new` 2463038 → 2899572 ns（**+17.7%**），同文件对照 `iter_set` −1.6%（±3% 内）；门槛未达 → REJECT，已 `git checkout -- src/types/set.rs` 回退；详见 `perf-report/RESULTS-ROUND3.md` | p1：取 R2-04 |
-| 3 | p1：R2-04 候选判定 | in-progress | | R2-04 |
+| 3 | p1：R2-04 候选判定 | done | 实现（`try_attach` 在单次 TLS 访问内读计数并自增，命中直接返回 `Assumed`）后：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed；A/B `workflow/ab3/base-R2-04.txt` vs `opt-R2-04.txt` / `opt-R2-04b.txt` 各 54 行 → 首测 +2.2%、重测 −5.2%；同目录对照 `ctl-R2-04-pristine-optdir.txt` vs `opt-R2-04b.txt` → **−4.9%**（低于 ≥5% 门槛），无关点位漂移 `list_get_item_unchecked` −13.3%、`tuple_nth_back` +16.7%；机制上目标 bench 忙等循环每轮 attach 计数为 0（`src/marker.rs:414-415` guard 即析构），快路未触发 → REJECT，已 `git checkout -- src/internal/state.rs` 回退；详见 `perf-report/RESULTS-ROUND3.md` | p1：取 R2-05 |
+| 4 | p1：R2-05 候选判定 | in-progress | | R2-05 |
 
 ## 备注
 
@@ -26,6 +27,7 @@
 - `workflow/bench.sh` 的点位前缀会顺带命中额外测试：`list_get_item` 命中 `list_get_item_unchecked`，`tuple_nth` 命中 `tuple_nth_back`，故每轮 18 行而非 15 行；与第二轮口径一致。
 - 本轮每次以 `bash workflow/bench.sh ... 1` 单独调用三次，每块都标 `r1`；`compare.py` 按 (bench, 点) 聚合、忽略轮次标签，仍得到每点 3 个样本，中位数口径不变。
 - R2-03 原始数据在本地 `workflow/ab3/`（不提交）。目标点 `set_new` 三次采样 2.90/2.89/2.90 ms 稳定回归；同文件对照 `iter_set` ±1.6%，排除布局漂移。
+- R2-04 原始数据与补丁快照在 `workflow/ab3/`（不提交）：`base-R2-04.txt`、`opt-R2-04.txt`（首测，含 11.9 µs 离群干扰）、`opt-R2-04b.txt`（重测）、`ctl-R2-04-pristine-optdir.txt`（同目录纯净对照）、`patch-R2-04.diff`。补丁二进制两次 3 轮中位 8126 vs 7537（7.2% 摆动）与效应量同阶；同目录对照 −4.9% 未过门槛。源码已回退，当前树干净。
 
 ## 轮次日志
 
@@ -33,3 +35,4 @@
 |---|---|---|---|---|
 | 1 | 2026-11-30T19:26:32Z | p0 基线确认：门禁测试 + `target-lr-base` 三轮基线（每轮 18 点） | `workflow3/baseline/head.txt`（54 行） | 878 passed；基线每点 3 轮（18 点 × 3/3）；P3_BASE = `2aed844b` |
 | 2 | 2026-11-30T19:52:38Z | p1 R2-03：精确 size_hint 走 `PyList` 预收集 + 一次 `PySet_New`；测试后 3 轮 A/B | `workflow/ab3/base-R2-03.txt`、`workflow/ab3/opt-R2-03.txt`；`perf-report/RESULTS-ROUND3.md` | `set_new` +17.7%（回归）→ REJECT，源码已回退；879 passed（实现态） |
+| 3 | 2026-11-30T20:43:34Z | p1 R2-04：`try_attach` 单次 TLS 访问内读计数+自增；测试 + 首测（含外部干扰）+ 重测 + 同目录纯净对照 | `workflow/ab3/base-R2-04.txt`、`opt-R2-04.txt`、`opt-R2-04b.txt`、`ctl-R2-04-pristine-optdir.txt`、`patch-R2-04.diff`；`perf-report/RESULTS-ROUND3.md` | 协议 −5.2% / 同目录对照 −4.9%，快路未被目标 bench 触发且无关点漂移 ±13~17% → REJECT，源码已回退；878 passed（实现态） |
