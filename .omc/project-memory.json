@@ -1,0 +1,430 @@
+{
+  "version": "1.0.0",
+  "lastScanned": 1796054107417,
+  "projectRoot": "C:\\myprogram\\code\\py03\\longrun-opt",
+  "techStack": {
+    "languages": [
+      {
+        "name": "Rust",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "Cargo.toml"
+        ]
+      },
+      {
+        "name": "Python",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "pyproject.toml"
+        ]
+      }
+    ],
+    "frameworks": [
+      {
+        "name": "pytest",
+        "version": null,
+        "category": "testing"
+      }
+    ],
+    "packageManager": "cargo",
+    "runtime": null
+  },
+  "build": {
+    "buildCommand": "cargo build",
+    "testCommand": "cargo test",
+    "lintCommand": "cargo clippy",
+    "devCommand": "cargo run",
+    "scripts": {}
+  },
+  "conventions": {
+    "namingStyle": null,
+    "importStyle": null,
+    "testPattern": null,
+    "fileOrganization": null
+  },
+  "structure": {
+    "isMonorepo": false,
+    "workspaces": [],
+    "mainDirectories": [
+      "assets",
+      "examples",
+      "src",
+      "tests"
+    ],
+    "gitBranches": {
+      "defaultBranch": "ai_data",
+      "branchingStrategy": null
+    }
+  },
+  "customNotes": [],
+  "directoryMap": {
+    "assets": {
+      "path": "assets",
+      "purpose": "Static assets",
+      "fileCount": 1,
+      "lastAccessed": 1796054107398,
+      "keyFiles": [
+        "script.py"
+      ]
+    },
+    "branding": {
+      "path": "branding",
+      "purpose": null,
+      "fileCount": 4,
+      "lastAccessed": 1796054107398,
+      "keyFiles": [
+        "pyo3logo.png",
+        "pyo3logo.svg",
+        "pyotr.png",
+        "pyotr.svg"
+      ]
+    },
+    "emscripten": {
+      "path": "emscripten",
+      "purpose": null,
+      "fileCount": 4,
+      "lastAccessed": 1796054107399,
+      "keyFiles": [
+        "env.sh",
+        "Makefile",
+        "runner.py"
+      ]
+    },
+    "examples": {
+      "path": "examples",
+      "purpose": "Example code",
+      "fileCount": 2,
+      "lastAccessed": 1796054107401,
+      "keyFiles": [
+        "Cargo.toml",
+        "README.md"
+      ]
+    },
+    "guide": {
+      "path": "guide",
+      "purpose": null,
+      "fileCount": 3,
+      "lastAccessed": 1796054107402,
+      "keyFiles": [
+        "book.toml",
+        "pyclass-parameters.md",
+        "pyo3_version.py"
+      ]
+    },
+    "newsfragments": {
+      "path": "newsfragments",
+      "purpose": null,
+      "fileCount": 11,
+      "lastAccessed": 1796054107402,
+      "keyFiles": [
+        "5.changed.md",
+        "6213.changed.md",
+        "6214.changed.md",
+        "6214.fixed.md",
+        "6215.added.md"
+      ]
+    },
+    "perf-report": {
+      "path": "perf-report",
+      "purpose": null,
+      "fileCount": 6,
+      "lastAccessed": 1796054107402,
+      "keyFiles": [
+        "additional-optimizations.patch",
+        "additional-optimizations.stat.txt",
+        "METHODOLOGY.md",
+        "NEXT_OPTIMIZATIONS.md",
+        "PERF_REPORT.md"
+      ]
+    },
+    "pyo3-benches": {
+      "path": "pyo3-benches",
+      "purpose": null,
+      "fileCount": 2,
+      "lastAccessed": 1796054107403,
+      "keyFiles": [
+        "build.rs",
+        "Cargo.toml"
+      ]
+    },
+    "pyo3-build-config": {
+      "path": "pyo3-build-config",
+      "purpose": null,
+      "fileCount": 4,
+      "lastAccessed": 1796054107403,
+      "keyFiles": [
+        "build.rs",
+        "Cargo.toml",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ]
+    },
+    "pyo3-ffi": {
+      "path": "pyo3-ffi",
+      "purpose": null,
+      "fileCount": 6,
+      "lastAccessed": 1796054107404,
+      "keyFiles": [
+        "ACKNOWLEDGEMENTS",
+        "build.rs",
+        "Cargo.toml",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ]
+    },
+    "pyo3-ffi-check": {
+      "path": "pyo3-ffi-check",
+      "purpose": null,
+      "fileCount": 4,
+      "lastAccessed": 1796054107404,
+      "keyFiles": [
+        "build.rs",
+        "Cargo.toml",
+        "README.md",
+        "wrapper.h"
+      ]
+    },
+    "pyo3-introspection": {
+      "path": "pyo3-introspection",
+      "purpose": null,
+      "fileCount": 3,
+      "lastAccessed": 1796054107404,
+      "keyFiles": [
+        "Cargo.toml",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ]
+    },
+    "pyo3-macros": {
+      "path": "pyo3-macros",
+      "purpose": null,
+      "fileCount": 3,
+      "lastAccessed": 1796054107405,
+      "keyFiles": [
+        "Cargo.toml",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ]
+    },
+    "pyo3-macros-backend": {
+      "path": "pyo3-macros-backend",
+      "purpose": null,
+      "fileCount": 4,
+      "lastAccessed": 1796054107405,
+      "keyFiles": [
+        "build.rs",
+        "Cargo.toml",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ]
+    },
+    "pyo3-runtime": {
+      "path": "pyo3-runtime",
+      "purpose": null,
+      "fileCount": 4,
+      "lastAccessed": 1796054107406,
+      "keyFiles": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "pyproject.toml",
+        "README.md"
+      ]
+    },
+    "pytests": {
+      "path": "pytests",
+      "purpose": null,
+      "fileCount": 7,
+      "lastAccessed": 1796054107407,
+      "keyFiles": [
+        "build.rs",
+        "Cargo.toml",
+        "conftest.py",
+        "MANIFEST.in",
+        "noxfile.py"
+      ]
+    },
+    "src": {
+      "path": "src",
+      "purpose": "Source code",
+      "fileCount": 29,
+      "lastAccessed": 1796054107407,
+      "keyFiles": [
+        "buffer.rs",
+        "byteswriter.rs",
+        "call.rs",
+        "conversion.rs",
+        "coroutine.rs"
+      ]
+    },
+    "tests": {
+      "path": "tests",
+      "purpose": "Test files",
+      "fileCount": 47,
+      "lastAccessed": 1796054107408,
+      "keyFiles": [
+        "test_anyhow.rs",
+        "test_append_to_inittab.rs",
+        "test_arithmetics.rs",
+        "test_buffer.rs",
+        "test_buffer_protocol.rs"
+      ]
+    },
+    "workflow": {
+      "path": "workflow",
+      "purpose": null,
+      "fileCount": 5,
+      "lastAccessed": 1796054107408,
+      "keyFiles": [
+        "bench.sh",
+        "compare.py",
+        "progress-token.py",
+        "round-gate.cmd",
+        "session-claude.cmd"
+      ]
+    },
+    "guide\\src": {
+      "path": "guide\\src",
+      "purpose": "Source code",
+      "fileCount": 28,
+      "lastAccessed": 1796054107409,
+      "keyFiles": [
+        "advanced.md",
+        "async-await.md",
+        "building-and-distribution.md"
+      ]
+    },
+    "pyo3-build-config\\src": {
+      "path": "pyo3-build-config\\src",
+      "purpose": "Source code",
+      "fileCount": 4,
+      "lastAccessed": 1796054107410,
+      "keyFiles": [
+        "errors.rs",
+        "impl_.rs",
+        "import_lib.rs"
+      ]
+    },
+    "pyo3-ffi\\examples": {
+      "path": "pyo3-ffi\\examples",
+      "purpose": "Example code",
+      "fileCount": 1,
+      "lastAccessed": 1796054107411,
+      "keyFiles": [
+        "README.md"
+      ]
+    },
+    "pyo3-ffi\\src": {
+      "path": "pyo3-ffi\\src",
+      "purpose": "Source code",
+      "fileCount": 58,
+      "lastAccessed": 1796054107411,
+      "keyFiles": [
+        "abstract_.rs",
+        "bltinmodule.rs",
+        "boolobject.rs"
+      ]
+    },
+    "pyo3-ffi-check\\src": {
+      "path": "pyo3-ffi-check\\src",
+      "purpose": "Source code",
+      "fileCount": 1,
+      "lastAccessed": 1796054107412,
+      "keyFiles": [
+        "main.rs"
+      ]
+    },
+    "pyo3-introspection\\src": {
+      "path": "pyo3-introspection\\src",
+      "purpose": "Source code",
+      "fileCount": 4,
+      "lastAccessed": 1796054107412,
+      "keyFiles": [
+        "introspection.rs",
+        "lib.rs",
+        "model.rs"
+      ]
+    },
+    "pyo3-introspection\\tests": {
+      "path": "pyo3-introspection\\tests",
+      "purpose": "Test files",
+      "fileCount": 1,
+      "lastAccessed": 1796054107412,
+      "keyFiles": [
+        "test.rs"
+      ]
+    },
+    "pyo3-macros\\src": {
+      "path": "pyo3-macros\\src",
+      "purpose": "Source code",
+      "fileCount": 1,
+      "lastAccessed": 1796054107413,
+      "keyFiles": [
+        "lib.rs"
+      ]
+    },
+    "pyo3-macros-backend\\src": {
+      "path": "pyo3-macros-backend\\src",
+      "purpose": "Source code",
+      "fileCount": 19,
+      "lastAccessed": 1796054107413,
+      "keyFiles": [
+        "attributes.rs",
+        "combine_errors.rs",
+        "derive_attributes.rs"
+      ]
+    },
+    "pyo3-runtime\\src": {
+      "path": "pyo3-runtime\\src",
+      "purpose": "Source code",
+      "fileCount": 0,
+      "lastAccessed": 1796054107413,
+      "keyFiles": []
+    },
+    "pyo3-runtime\\tests": {
+      "path": "pyo3-runtime\\tests",
+      "purpose": "Test files",
+      "fileCount": 1,
+      "lastAccessed": 1796054107414,
+      "keyFiles": [
+        "__init__.py"
+      ]
+    },
+    "pytests\\src": {
+      "path": "pytests\\src",
+      "purpose": "Source code",
+      "fileCount": 17,
+      "lastAccessed": 1796054107414,
+      "keyFiles": [
+        "awaitable.rs",
+        "buf_and_str.rs",
+        "comparisons.rs"
+      ]
+    },
+    "pytests\\stubs": {
+      "path": "pytests\\stubs",
+      "purpose": "Stub implementations",
+      "fileCount": 17,
+      "lastAccessed": 1796054107414,
+      "keyFiles": [
+        "awaitable.pyi",
+        "buf_and_str.pyi",
+        "comparisons.pyi"
+      ]
+    },
+    "pytests\\tests": {
+      "path": "pytests\\tests",
+      "purpose": "Test files",
+      "fileCount": 16,
+      "lastAccessed": 1796054107415,
+      "keyFiles": [
+        "test_awaitable.py",
+        "test_buf_and_str.py",
+        "test_comparisons.py"
+      ]
+    }
+  },
+  "hotPaths": [],
+  "userDirectives": []
+}

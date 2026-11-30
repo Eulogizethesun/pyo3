@@ -1,3 +1,4 @@
+#[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
 use crate::types::PyIterator;
 use crate::{
     err::{self, PyErr, PyResult},
