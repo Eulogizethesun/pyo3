@@ -100,6 +100,27 @@
 - **机制分析（测量为准，原因部分为推测）**：候选预期省掉一次 `PyTuple_GET_SIZE`（即 `ob_size` 字段读取），但实测反而多出约 0.58 ns/次（50 次/轮）。可能来源：(1) `checked_add` 引入进位分支与 `?` 早返回，在 `nth` 热路径上比一次 L1 命中的字段读取更贵；(2) 被改函数内联进 benchmark 闭包后改变了代码对齐/宏融合。两种因素本组测量无法区分；无论何者，均无正向收益。
 - **适用面**：该路径在「超大 `n` 触发回绕」时修复了潜在下溢，但正常 `nth/nth_back` 无性能收益；若后续仅出于安全重做，应单独以正确性目标评估，不计入性能候选。
 
+### R2-10 TLS 待处理 decref 缓冲容量 64→256 —— REJECT（低于门槛）
+
+- **目标点**：`drop_many_objects_multiple_threads`（`bench_py`，5 线程各 drop 200 个 `Py`，主线程忙等 attach）
+- **实现**：`src/internal/state.rs:191` 的 `TLS_PENDING_DECREFS_CAPACITY` 由 `64` 改为 `256`。仅改批量阈值，语义不变：TLS 缓冲满即 flush 到全局池，线程 attach/detach 末尾与线程退出仍会 drain；缓冲分配仍保留复用。
+- **测试**：实现态定向 `internal::state` 测试 → 11 passed；`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → **878 passed, 0 failed**（既有测试以常量参数化，容量增大仅增加分配量）。之后已 `git checkout -- src/internal/state.rs` 回退，补丁快照保存于 `workflow/ab3/patch-R2-10.diff`（不提交）。
+- **A/B 命令**：
+  - base：`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow/ab3/base-R2-10.txt 1` ×3
+  - opt：`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab3/opt-R2-10.txt 1` ×3
+  - 对比：`python workflow/compare.py workflow/ab3/base-R2-10.txt workflow/ab3/opt-R2-10.txt`
+- **中位数（ns/iter，3/3）**：
+
+| bench 点 | base | opt | delta |
+|---|---:|---:|---:|
+| `drop_many_objects_multiple_threads`（目标） | 7268 | 7343 | **+1.0%** |
+
+  目标点原始采样：base 7421/7268/7077（±716/±604/±912）；opt 7343/7531/6767（±923/±1428/±1216）。两组分布完全重叠，opt 三个样本跨度 11.3%，效应量与自报误差同阶。
+- **布局对照（如实记录）**：本轮全表其余 17 个点位漂移均在 **±1.4%** 内（最大 `decimal_via_extract` −1.4%、`iter_list` +1.0%、`identify_object_type` +1.0%），构建布局稳定，未出现前几轮的 ±10% 漂移；`bench_py` 在固定点位中只有目标点一个，无同 bench 文件独立对照点。
+- **判定**：REJECT。目标点 +1.0%，未达 ≥5% 门槛，已回退源码。
+- **机制分析（测量为准，原因部分为推测）**：5 线程 × 200 drops。容量 64 时每线程约 4 次全局池加锁（64/128/192 三次满 flush + detach 末尾 drain 剩余 8 个）；容量 256 时降为 detach 末尾 1 次。理论上每轮每线程省 3 次 mutex，但 ~7.3 µs 窗口由 `PyGILState_Ensure`、线程调度与 barrier 同步主导，池锁频率下降不可观测。实测 +1.0% 与噪声同阶，与 R2-05 的窗口分析一致。
+- **适用面**：只有在 detached drop 热点且全局池锁竞争激烈（多线程高频并发 flush）时可能有意义；本 bench 每线程每轮仅一次 flush 的粒度下不可观测，不纳入。
+
 ## 洁净收口
 
 （待 p2）
@@ -112,4 +133,4 @@
 | R2-04 | `drop_many_objects_multiple_threads` | −5.2%（协议）/ −4.9%（同目录对照） | REJECT（低于门槛 + 快路未触发 + 布局漂移） |
 | R2-05 | `drop_many_objects_multiple_threads` | +1.9% | REJECT（低于门槛 + 布局漂移） |
 | R2-09 | `tuple_nth` / `tuple_nth_back` | `tuple_nth` +7.6%、`tuple_nth_back` +2.8~3.9%（同目录对照同向） | REJECT（回归） |
-| R2-10 | `drop_many_objects_multiple_threads` | — | 待判定 |
+| R2-10 | `drop_many_objects_multiple_threads` | +1.0% | REJECT（低于门槛） |
