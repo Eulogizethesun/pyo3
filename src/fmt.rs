@@ -38,16 +38,21 @@ use {
 #[macro_export]
 macro_rules! py_format {
     ($py: expr, $($arg:tt)*) => {{
-        if let Some(static_string) = format_args!($($arg)*).as_str() {
-            static INTERNED: $crate::sync::PyOnceLock<$crate::Py<$crate::types::PyString>> = $crate::sync::PyOnceLock::new();
-            Ok(
-                INTERNED
-                .get_or_init($py, || $crate::types::PyString::intern($py, static_string).unbind())
-                .bind($py)
-                .to_owned()
-            )
-        } else {
-            $crate::types::PyString::from_fmt($py, format_args!($($arg)*))
+        // Bind the `Arguments` once: `format_args!` evaluates its arguments, so
+        // expanding it twice would evaluate every argument expression twice.
+        match format_args!($($arg)*) {
+            args => match args.as_str() {
+                Some(static_string) => {
+                    static INTERNED: $crate::sync::PyOnceLock<$crate::Py<$crate::types::PyString>> = $crate::sync::PyOnceLock::new();
+                    Ok(
+                        INTERNED
+                        .get_or_init($py, || $crate::types::PyString::intern($py, static_string).unbind())
+                        .bind($py)
+                        .to_owned()
+                    )
+                }
+                None => $crate::types::PyString::from_fmt($py, args),
+            },
         }
     }}
 }

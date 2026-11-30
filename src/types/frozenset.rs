@@ -137,7 +137,16 @@ pub trait PyFrozenSetMethods<'py>: crate::sealed::Sealed {
 impl<'py> PyFrozenSetMethods<'py> for Bound<'py, PyFrozenSet> {
     #[inline]
     fn len(&self) -> usize {
-        unsafe { ffi::PySet_Size(self.as_ptr()) as usize }
+        unsafe {
+            #[cfg(all(not(any(PyPy, GraalPy)), not(Py_LIMITED_API), not(Py_GIL_DISABLED)))]
+            {
+                ffi::PySet_GET_SIZE(self.as_ptr()) as usize
+            }
+            #[cfg(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
+            {
+                ffi::PySet_Size(self.as_ptr()) as usize
+            }
+        }
     }
 
     fn contains<K>(&self, key: K) -> PyResult<bool>

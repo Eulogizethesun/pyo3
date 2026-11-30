@@ -217,6 +217,7 @@ pub trait PyTupleMethods<'py>: crate::sealed::Sealed {
 }
 
 impl<'py> PyTupleMethods<'py> for Bound<'py, PyTuple> {
+    #[inline]
     fn len(&self) -> usize {
         unsafe {
             #[cfg(not(any(Py_LIMITED_API, PyPy, GraalPy)))]

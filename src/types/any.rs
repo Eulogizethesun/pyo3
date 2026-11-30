@@ -1367,7 +1367,18 @@ impl<'py> PyAnyMethods<'py> for Bound<'py, PyAny> {
     }
 
     fn is_truthy(&self) -> PyResult<bool> {
-        let v = unsafe { ffi::PyObject_IsTrue(self.as_ptr()) };
+        // Fast path: the singletons are overwhelmingly common comparison
+        // results, and `PyObject_IsTrue` maps them to constants.
+        let ptr = self.as_ptr();
+        unsafe {
+            if ptr == ffi::Py_True() {
+                return Ok(true);
+            }
+            if ptr == ffi::Py_False() || ptr == ffi::Py_None() {
+                return Ok(false);
+            }
+        }
+        let v = unsafe { ffi::PyObject_IsTrue(ptr) };
         err::error_on_minusone(self.py(), v)?;
         Ok(v != 0)
     }

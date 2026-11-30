@@ -197,12 +197,13 @@ macro_rules! pyobject_native_type_info(
                     // so this is an optimization with identical semantics; the
                     // check function remains the authority for subtypes.
                     //
-                    // Gated to Python < 3.14, where `Py_TYPE` is an inline field
-                    // read; from 3.14 it is an out-of-line call and the extra
-                    // comparison would only add cost. `TYPE_OBJECT_IS_STATIC` is
-                    // false for heap-imported type objects (e.g. PyPy/GraalPy or
-                    // lazily-imported ABCs), for which this branch folds away.
-                    #[cfg(not(Py_3_14))]
+                    // `Py_TYPE` is an inline field read except on the 3.14+
+                    // limited API, where it is an out-of-line call; there the
+                    // extra comparison would only add cost.
+                    // `TYPE_OBJECT_IS_STATIC` is false for heap-imported type
+                    // objects (e.g. PyPy/GraalPy or lazily-imported ABCs), for
+                    // which this branch folds away.
+                    #[cfg(any(not(Py_3_14), not(Py_LIMITED_API)))]
                     if <Self as $crate::type_object::PyTypeInfo>::TYPE_OBJECT_IS_STATIC {
                         // SAFETY: `obj.as_ptr()` is a valid `PyObject` pointer and,
                         // for static type objects, `type_object_raw` yields the

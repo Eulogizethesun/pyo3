@@ -291,6 +291,20 @@ impl ReferencePool {
         }
         count
     }
+
+    /// Returns an empty batch's allocation to the pool, so that it is reused by
+    /// the next flush instead of allocating a fresh `Vec` every drain/flush
+    /// cycle (and freeing the one swapped out by `swap_pending_decrefs`).
+    fn restore_spare(&self, batch: PyObjVec) {
+        if batch.capacity() == 0 {
+            return;
+        }
+        debug_assert!(batch.is_empty());
+        let mut pending_decrefs = self.pending_decrefs.lock().unwrap();
+        if pending_decrefs.is_empty() {
+            *pending_decrefs = batch;
+        }
+    }
 }
 
 #[cfg(not(pyo3_disable_reference_pool))]
@@ -351,6 +365,12 @@ fn drop_deferred_references(_py: Python<'_>) {
                 // `__del__` handlers re-entering the drain cannot deadlock.
                 for ptr in batch.drain(..) {
                     unsafe { ffi::Py_DECREF(ptr.as_ptr()) };
+                }
+                if !took_from_tls {
+                    // The batch came from the pool (the probe found our TLS
+                    // buffer empty): give the allocation back so the pool does
+                    // not have to allocate again on its next flush.
+                    pool.restore_spare(mem::take(&mut batch));
                 }
             }
         }

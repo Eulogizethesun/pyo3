@@ -56,6 +56,7 @@ impl PyBytes {
     /// The bytestring is initialized by copying the data from the `&[u8]`.
     ///
     /// Panics if out of memory.
+    #[inline]
     pub fn new<'p>(py: Python<'p>, s: &[u8]) -> Bound<'p, PyBytes> {
         let ptr = s.as_ptr().cast();
         let len = s.len() as ffi::Py_ssize_t;
@@ -99,6 +100,9 @@ impl PyBytes {
             let pyptr = ffi::PyBytes_FromStringAndSize(std::ptr::null(), len as ffi::Py_ssize_t);
             // Check for an allocation error and return it
             let pybytes = pyptr.assume_owned_or_err(py)?.cast_into_unchecked();
+            #[cfg(not(any(Py_LIMITED_API, PyPy, GraalPy)))]
+            let buffer: *mut u8 = ffi::PyBytes_AS_STRING(pyptr) as *mut u8;
+            #[cfg(any(Py_LIMITED_API, PyPy, GraalPy))]
             let buffer: *mut u8 = ffi::PyBytes_AsString(pyptr).cast();
             debug_assert!(!buffer.is_null());
             // Zero-initialise the uninitialised bytestring
@@ -190,6 +194,7 @@ impl<'py> PyBytesMethods<'py> for Bound<'py, PyBytes> {
 impl<'a> Borrowed<'a, '_, PyBytes> {
     /// Gets the Python string as a byte slice.
     #[allow(clippy::wrong_self_convention)]
+    #[inline]
     pub(crate) fn as_bytes(self) -> &'a [u8] {
         unsafe {
             #[cfg(not(Py_LIMITED_API))]

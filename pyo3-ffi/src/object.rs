@@ -204,7 +204,7 @@ extern "C" {
 }
 
 #[inline]
-#[cfg(not(Py_3_14))]
+#[cfg(any(not(Py_3_14), not(Py_LIMITED_API)))]
 pub unsafe fn Py_TYPE(ob: *mut PyObject) -> *mut PyTypeObject {
     #[cfg(not(GraalPy))]
     return (*ob).ob_type;
@@ -213,7 +213,7 @@ pub unsafe fn Py_TYPE(ob: *mut PyObject) -> *mut PyTypeObject {
 }
 
 #[cfg_attr(windows, link(name = "pythonXY"))]
-#[cfg(Py_3_14)]
+#[cfg(all(Py_3_14, Py_LIMITED_API))]
 extern "C" {
     #[cfg_attr(PyPy, link_name = "PyPy_TYPE")]
     pub fn Py_TYPE(ob: *mut PyObject) -> *mut PyTypeObject;

@@ -300,6 +300,7 @@ impl<'py> PyDictMethods<'py> for Bound<'py, PyDict> {
         unsafe { ffi::PyDict_Clear(self.as_ptr()) }
     }
 
+    #[inline]
     fn len(&self) -> usize {
         dict_len(self) as usize
     }
@@ -484,6 +485,7 @@ impl<'a, 'py> Borrowed<'a, 'py, PyDict> {
     }
 }
 
+#[inline]
 fn dict_len(dict: &Bound<'_, PyDict>) -> Py_ssize_t {
     #[cfg(any(not(Py_3_8), PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
     unsafe {
