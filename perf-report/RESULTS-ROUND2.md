@@ -1,6 +1,6 @@
 # PyO3 第二轮优化结果（Round 2）
 
-> 状态：p2 已完成 2 个候选（R2-01、R2-02 均为 accept）；p3 洁净收口待做。
+> 状态：p2 已完成 2 个候选（R2-01、R2-02 均为 accept）；p3 洁净收口已完成（见第 3 节）。
 > 基线：`longrun/opt2` @ `97cc2ba4`（p2 起点；p0 复核 `cargo test --lib` → 878 passed）。
 > 环境：Windows 11，Python 3.14.4，`--offline`，专用 target 目录在仓库外。
 
@@ -84,7 +84,67 @@
 
 ## 3. 最终洁净收口表
 
-（p3 阶段填写：独立 target 交替 3 轮，`workflow/final/base.txt` vs `workflow/final/opt.txt`，含分组几何平均。）
+- 口径（p3）：基线 = p2 起点 `97cc2ba4`，在独立工作树 `../lr-clean-base`（detached HEAD）中构建；优化 = 最终 HEAD `300953fb`（本工作区）。
+- target 目录均为全新首次构建、互不共享：基线 `C:/myprogram/code/py03/target-lr-clean-base`，优化 `C:/myprogram/code/py03/target-lr-clean-opt`。
+- 两树源码差异（`git diff --stat 97cc2ba4 300953fb`）仅 3 个源文件：`pyo3-ffi/src/cpython/unicodeobject.rs`、`src/types/string.rs`（R2-01）、`src/types/list.rs`（R2-02），其余为 `PROGRESS.md` / 本文件。
+- 命令（基线/优化交替，成对 3 轮；每轮写入同一文件追加）：
+
+```bash
+# 基线（在 ../lr-clean-base 内执行，输出落回主工作区）
+(cd ../lr-clean-base && bash workflow/bench.sh C:/myprogram/code/py03/target-lr-clean-base \
+   C:/myprogram/code/py03/longrun-opt/workflow/final/base.txt 1)
+# 优化
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-clean-opt workflow/final/opt.txt 1
+# 两条命令各重复 3 次（b1,o1,b2,o2,b3,o3）
+python workflow/compare.py workflow/final/base.txt workflow/final/opt.txt
+```
+
+- 产物：`workflow/final/base.txt`、`workflow/final/opt.txt`，各 54 行；`compare.py` 解析 18 点位 × 3/3 轮。
+
+| 点位 | 分组 | base (ns) | opt (ns) | delta |
+|---|---|---:|---:|---:|
+| `extract_str_extract_success`（R2-01 目标） | extract | 8 | 6 | **−25.0%** |
+| `decimal_via_extract`（R2-01 联动旁证） | extract | 73 | 68 | **−6.8%** |
+| `extract_int_extract_success` | extract | 4 | 4 | +0.0%（<5 ns，噪声） |
+| `extract_bigint_small` | extract | 15 | 15 | +0.0% |
+| `list_get_item`（R2-02 目标） | list | 496943 | 394284 | **−20.7%** |
+| `iter_list` | list | 379319 | 428884 | **+13.1%**（布局效应，见下） |
+| `list_get_item_unchecked` | list | 381297 | 419227 | +9.9%（布局效应，见下） |
+| `iter_dict` | dict | 1356664 | 1361755 | +0.4% |
+| `dict_get_item` | dict | 1806599 | 1883860 | +4.3% |
+| `iter_set` | set | 1210794 | 1298966 | +7.3%（布局效应，见下） |
+| `set_new` | set | 2436966 | 2480715 | +1.8% |
+| `identify_object_type` | type/ordered | 482 | 487 | +1.0% |
+| `ordered_dunder_methods` | type/ordered | 29 | 29 | +0.0%（亚 30 ns，噪声） |
+| `ordered_richcmp` | type/ordered | 29 | 30 | +3.4%（亚 30 ns，噪声） |
+| `drop_many_objects_multiple_threads` | lifecycle | 7917 | 7571 | −4.4% |
+| `tuple_into_pyobject` | tuple | 53 | 52 | −1.9% |
+| `tuple_nth` | tuple | 400 | 386 | −3.5% |
+| `tuple_nth_back` | tuple | 399 | 385 | −3.5% |
+
+**分组几何平均**（几何平均 = `exp(mean(ln(opt/base))) − 1`，每点取 3 轮中位数）：
+
+| 分组 | 点位数 | 几何平均 delta | 点位明细 |
+|---|---:|---:|---|
+| list | 3 | −0.46% | `iter_list` +13.1%、`list_get_item` −20.7%、`list_get_item_unchecked` +9.9% |
+| dict | 2 | +2.31% | `iter_dict` +0.4%、`dict_get_item` +4.3% |
+| set | 2 | +4.50% | `iter_set` +7.3%、`set_new` +1.8% |
+| extract | 4 | **−8.58%** | `extract_str_extract_success` −25.0%、`decimal_via_extract` −6.8%、其余两点 ±0.0% |
+| type / ordered | 3 | +1.48% | `identify_object_type` +1.0%、`ordered_dunder_methods` ±0.0%、`ordered_richcmp` +3.4% |
+| lifecycle | 1 | −4.37% | `drop_many_objects_multiple_threads` −4.4% |
+| tuple | 3 | −2.97% | `tuple_into_pyobject` −1.9%、`tuple_nth` −3.5%、`tuple_nth_back` −3.5% |
+| **全部 18 点** | 18 | **−1.81%** | 目标点几何平均 **−22.86%**；其余 16 点 **+1.19%** |
+
+**读数说明（如实记录）**
+
+- 两个目标点在洁净 A/B 中方向与幅度均复现：`extract_str_extract_success` 3/3 轮 8→6 ns（−25.0%），`list_get_item` 3/3 轮 493850–498252 → 393458–395201 ns（−20.7%）。R2-01、R2-02 的结论在独立 target 目录下成立。
+- `iter_list` +13.1%、`iter_list_unchecked` +9.9%、`iter_set` +7.3% 是**构建布局效应**（L1 布局税），不是三处改动写出的代码路径：
+  - 两树内每点 3/3 轮读数高度稳定（`iter_list` 基线 382753/378383/379319，优化 428055/429938/428884），差异是确定性的构建产物差异，不是轮次噪声。
+  - 同一源码 `97cc2ba4` 在**旧**目录 `target-lr-base` 测得 `iter_list` 423872/425925/427231（`workflow/ab/base-R2-01.txt`），在**全新**目录测得 378383–382753；同一源码换构建目录读数差 ≈10.9%，说明该点对二进制布局高度敏感。
+  - p2 的同源/同目录对照显示单项改动本身不搬动该点：R2-01 同源 A/B（`base-R2-01.txt` 425925 → `opt-R2-01.txt` 429311）`iter_list` +0.8%；R2-02 同目录纯净对照（`ctl-R2-02-pristine-optdir.txt` 426317 → `opt-R2-02b.txt` 423265）`iter_list` −0.7%。旧目录下最终 HEAD 的 `iter_list`（423265–426040）与基线（421803–427231）也基本一致。
+  - 结论：洁净表中 `iter_list`/`iter_set`/`list_get_item_unchecked` 的位移来自全新目录下的代码/数据布局；按 PLAN 的「亚 5% / 波动」口径不作为新结论，也不掩饰：最终净效应需按整表几何平均解读。
+- 亚 5 ns 点位（`extract_int_extract_success` 4 ns、`ordered_*` 29/30 ns）按噪声/不确定处理。
+- 收尾：`git worktree remove ../lr-clean-base` 已删除独立基线工作树。
 
 ## 4. 复现
 
