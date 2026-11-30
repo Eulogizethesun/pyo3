@@ -1,10 +1,17 @@
 # PyO3 第二轮优化结果（Round 2）
 
-> 状态：p2 已完成 2 个候选（R2-01、R2-02 均为 accept）；p3 洁净收口已完成（见第 3 节）。
+> 状态：p2 已完成 2 个候选（R2-01、R2-02 均为 accept）；p3 洁净收口已完成（见第 5 节）；p4 报告与收尾完成。
 > 基线：`longrun/opt2` @ `97cc2ba4`（p2 起点；p0 复核 `cargo test --lib` → 878 passed）。
 > 环境：Windows 11，Python 3.14.4，`--offline`，专用 target 目录在仓库外。
 
-## 0. 测量协议
+## 0. 背景与目标
+
+- 起点分支 `longrun/opt2` 的 `perf/report-2026-11` 已合入 0.28.2 + 20 个待合入 MR 去重 + 4 组新增优化；本轮的**唯一完成定义**是：`cargo test --lib` 通过、本文件含「候选清单 / 逐候选 A/B / 洁净收口表 / 接受与拒绝结论」且 `workflow/campaign-done` 存在。
+- 执行协议（`PLAN.md`）：候选先按「税种 × bench 固定点位」排序（`perf-report/CANDIDATES-ROUND2.md`，10 条 + 14 条不建议项）；每个候选做「最小实现 → 定向/全量测试 → 与 HEAD 3 轮 A/B」；接受门槛为目标点中位数改善 ≥ 5% 且同 bench 文件独立对照点在 ±3% 内，亚 5 ns 或 <5% 视为噪声。
+- 本轮结果：2 个候选落地（R2-01、R2-02），洁净收口在全新 target 目录复现；源码净改动 3 个文件（`pyo3-ffi/src/cpython/unicodeobject.rs`、`src/types/string.rs`、`src/types/list.rs`），其余候选保留在清单中未实施。
+- 约束遵守：全程仅本地 commit，未 push、未改 remote、未访问 GitHub、未改 bench 定义与 `perf-report/PERF_REPORT.md`/`METHODOLOGY.md`/`NEXT_OPTIMIZATIONS.md`。
+
+## 1. 测量协议
 
 - 基准：`bash workflow/bench.sh <TGT> <OUT> 1`，同一文件分 3 次调用追加，每次 1 轮（每轮 18 个可解析点位）。
 - criterion 参数由 `workflow/bench.sh` 固定：`--sample-size 20 --measurement-time 2 --warm-up-time 1`。
@@ -12,7 +19,26 @@
 - 接受门槛：目标点中位数改善 ≥ 5%，且同 bench 文件对照点变化在 ±3% 内；亚 5 ns 或 <5% 变化按噪声处理。
 - target：基线 `C:/myprogram/code/py03/target-lr-base`，优化 `C:/myprogram/code/py03/target-lr-opt`（互不共享）。
 
-## 1. 逐候选 A/B
+## 2. 候选清单与处置
+
+排序与完整字段（`文件:行`、税种、bench 点、预期、风险、可测性、优先级）见 `perf-report/CANDIDATES-ROUND2.md`；本轮达到 p2 验收下限（≥2 个候选 A/B 判定）后收口，其余候选**未实施**，留给后续轮次，不视为本轮失败。
+
+| 排序 | ID | 候选 | 本轮判定 |
+|---:|---|---|---|
+| 1 | R2-01 | 3.14 非 limited `str` compact-ASCII 字段读快路 | **accept**（第 3 节） |
+| 2 | R2-02 | 非 limited `PyList::get_item` 字段读 | **accept**（第 3 节） |
+| 3 | R2-03 | `PySet::new` 经 `PyList` 预分配后一次 `PySet_New` | 未实施（保留） |
+| 4 | R2-04 | attach 入口合并「读计数 + 自增」TLS 访问 | 未实施（保留） |
+| 5 | R2-05 | `POOL` 静态化 + `pending_count` 独立 cache line | 未实施（保留） |
+| 6 | R2-06 | 类型判定失败侧 `tp_mro` 指针快扫 | 未实施（保留） |
+| 7 | R2-07 | 排序比较直调 `PyObject_RichCompareBool` | 未实施（保留） |
+| 8 | R2-08 | `FastExtract` compact `int` 直读 | 未实施（保留，高风险） |
+| 9 | R2-09 | tuple 迭代器去掉每步长度夹紧 | 未实施（保留） |
+| 10 | R2-10 | TLS 待释放缓冲容量 64 → 256 | 未实施（保留，调参型） |
+
+另 14 条「不建议做 / 无 bench 覆盖」见 `CANDIDATES-ROUND2.md` 第 2 节（含已有负结果的 `call_method` vectorcall、需改 bench 定义的 FASTCALL|KEYWORDS、≤3.11 分支、无固定点位的 PyErr/格式化/提取族等）。
+
+## 3. 逐候选 A/B
 
 ### R2-01 3.14 非 limited 恢复 `str` compact-ASCII 字段读快路 — **accept**
 
@@ -75,16 +101,16 @@
   - 回退：unsupported 配置编译期走原路径，代码逐字未变。
 - 结论：**accept**（目标 −20.3%，独立对照 +0.3%；机制参照点 +8.9% 为布局效应，已记录）。
 
-## 2. 接受 / 拒绝清单（截至目前）
+## 4. 接受 / 拒绝清单
 
 | ID | 候选 | 判定 | 目标点中位变化 | 记录 |
 |---|---|---|---|---|
 | R2-01 | 3.14 非 limited `str` compact-ASCII 快路 | **accept** | `extract_str_extract_success` −25.0% | 第 3 轮 |
 | R2-02 | 非 limited `PyList::get_item` 字段读 | **accept** | `list_get_item` −20.3% | 第 4 轮 |
 
-## 3. 最终洁净收口表
+## 5. 最终洁净收口表
 
-- 口径（p3）：基线 = p2 起点 `97cc2ba4`，在独立工作树 `../lr-clean-base`（detached HEAD）中构建；优化 = 最终 HEAD `300953fb`（本工作区）。
+- 口径（p3）：基线 = p2 起点 `97cc2ba4`，在独立工作树 `../lr-clean-base`（detached HEAD）中构建；优化 = `300953fb`（p2 结束时的源码 HEAD，本工作区）。其后的 `cfc1af03`（p3 记录）与 p4 提交只改 `PROGRESS.md` / 本文件，源码树与 `300953fb` 一致。
 - target 目录均为全新首次构建、互不共享：基线 `C:/myprogram/code/py03/target-lr-clean-base`，优化 `C:/myprogram/code/py03/target-lr-clean-opt`。
 - 两树源码差异（`git diff --stat 97cc2ba4 300953fb`）仅 3 个源文件：`pyo3-ffi/src/cpython/unicodeobject.rs`、`src/types/string.rs`（R2-01）、`src/types/list.rs`（R2-02），其余为 `PROGRESS.md` / 本文件。
 - 命令（基线/优化交替，成对 3 轮；每轮写入同一文件追加）：
@@ -146,7 +172,23 @@ python workflow/compare.py workflow/final/base.txt workflow/final/opt.txt
 - 亚 5 ns 点位（`extract_int_extract_success` 4 ns、`ordered_*` 29/30 ns）按噪声/不确定处理。
 - 收尾：`git worktree remove ../lr-clean-base` 已删除独立基线工作树。
 
-## 4. 复现
+## 6. 适用面汇总
+
+两个接受项都是「非 limited + GIL 构建」下的**直读字段快路**；不满足条件的构建在编译期走回路径，代码逐字不变，因此 abi3 wheel 与 free-threaded 构建无行为或性能回归风险。
+
+| 构建配置 | R2-01（`str` compact-ASCII 快路） | R2-02（`PyList::get_item` 字段读） |
+|---|---|---|
+| CPython 3.12–3.14，非 limited，GIL | ✓ 生效（3.14 GIL 构建为新增收益） | ✓ 生效 |
+| CPython ≤3.11，非 limited | ✓ 原路径本就生效，行为不变 | ✓ 生效（与既有 `get_item_unchecked` 同宏） |
+| limited API / abi3 | ✗ 保持 `PyUnicode_AsUTF8AndSize` | ✗ 保持 `PyList_GetItemRef` |
+| CPython 3.14 free-threaded（`Py_GIL_DISABLED`） | ✗ 位域布局不同，保持原路径 | ✗ 并发窗口，保持原路径 |
+| PyPy / GraalPy | ✗ 保持原路径 | ✗ 保持原路径 |
+
+- abi3 说明：两项均以 `not(Py_LIMITED_API)` 为编译期门，abi3 wheel 不含快路代码；同时 abi3 构建也不会因为 3.14 的 `PyUnicode_DATA` 变成 extern 而退化（走的仍是 API 函数）。
+- free-threaded 说明：R2-01 依据 `interned` 字段布局差异排除；R2-02 依据无 GIL 下 list 槽位可能并发变更排除；两者均未尝试在 free-threaded 下证明等价。
+- 语义等价已按 PLAN 对账：错误消息逐字（`IndexError: list index out of range`、UTF-8 提取错误）、引用计数平衡（`.to_owned()` 补 `Py_INCREF`）、迭代顺序/守卫、异常状态；全量 `cargo test --lib` 878 passed。
+
+## 7. 复现
 
 ```bash
 # R2-01：基线（p2 起点 97cc2ba4）

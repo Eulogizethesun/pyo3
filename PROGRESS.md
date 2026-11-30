@@ -1,7 +1,7 @@
 # PROGRESS
 
 - plan: `PLAN.md`
-- Updated: 2026-11-30T18:53:27Z
+- Updated: 2026-11-30T18:55:42Z
 
 ## Phases
 
@@ -11,7 +11,7 @@
 | p1 | 候选分诊 | W1 | done | `perf-report/CANDIDATES-ROUND2.md`：10 条排序候选 + 14 条「不建议做/无 bench 覆盖」；每条含 `文件:行`、税种、bench 点、预期、风险、可测性 | 按 p0 基线排序 |
 | p2 | 实现与单点验证 | W2 | done | R2-01 accept（`extract_str_extract_success` −25.0%）；R2-02 accept（`list_get_item` −20.3%，独立对照 `iter_list` +0.3%）；`cargo test --lib` 878 passed | 完成 2 个候选判定（p2 验收下限） |
 | p3 | 洁净收口 | W3 | done | `workflow/final/base.txt`（97cc2ba4，独立工作树 `../lr-clean-base`）vs `workflow/final/opt.txt`（300953fb），全新 target 目录交替 3 轮；`compare.py` 18 点 × 3/3：目标 `extract_str_extract_success` −25.0%、`list_get_item` −20.7%；全表几何平均 −1.81% | plan 外布局效应（`iter_list` +13.1%、`unchecked` +9.9%、`iter_set` +7.3%）已交叉验证并记录 |
-| p4 | 报告与收尾 | W4 | in-progress | | 写 campaign-done |
+| p4 | 报告与收尾 | W4 | done | `perf-report/RESULTS-ROUND2.md` 补全背景（第 0 节）、候选清单与处置（第 2 节）、适用面汇总（第 6 节），接受/拒绝与复现齐备；`workflow/campaign-done` 已写；`workflow\round-gate.cmd` → 878 passed, 0 failed, **exit 0** | campaign 收口 |
 
 ## Stages
 
@@ -21,7 +21,7 @@
 | 2 | p1：候选分诊 | done | `perf-report/CANDIDATES-ROUND2.md`（10 条：R2-01…R2-10，含 `文件:行`/税种/bench 点/预期/风险/可测性/优先级；另 14 条不建议项） | p2：取 R2-01 |
 | 3 | p2：实现与单点验证 | done | R2-01 **accept**：`workflow/ab/base-R2-01.txt`（8/8/8 ns）vs `workflow/ab/opt-R2-01.txt`（6/6/6 ns）→ −25.0%；对照 `extract_int_extract_success` 4→4 ns（±0.0%）；R2-02 **accept**：`workflow/ab/base-R2-02.txt` vs `opt-R2-02b.txt` → `list_get_item` 492624→392743 ns（−20.3%，3/3），独立对照 `iter_list` 422150→423265（+0.3%）；同目录纯净对照 `ctl-R2-02-pristine-optdir.txt` 复现目标 −20.7%；`cargo test --lib` 878 passed（含 `test_list_get_item_invalid_index`） | p3 |
 | 4 | p3：洁净收口 | done | `P2_BASE=97cc2ba4`，`HEAD=300953fb`；`git worktree add ../lr-clean-base 97cc2ba4`；`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-clean-base .../workflow/final/base.txt 1` 与 `bash workflow/bench.sh C:/myprogram/code/py03/target-lr-clean-opt workflow/final/opt.txt 1` 交替 3 对 → 各 54 行；`python workflow/compare.py` → 18 点 × 3/3；目标 −25.0% / −20.7%，全部 18 点几何平均 −1.81%；`git worktree remove ../lr-clean-base` | p4 |
-| 5 | p4：报告与收尾 | in-progress | — | 补全 RESULTS 背景/候选/结论/适用面/复现；PROGRESS 全 done；`workflow/campaign-done`；门禁退出 0 |
+| 5 | p4：报告与收尾 | done | `perf-report/RESULTS-ROUND2.md` 新增第 0 节背景、第 2 节 10 条候选处置表（2 accept / 8 保留）、第 6 节适用面汇总（abi3 / 3.14 / free-threaded），更新状态与第 5 节提交口径；`workflow/campaign-done` 写入；`cmd /c workflow\round-gate.cmd` → 878 passed, 0 failed, `GATE_EXIT=0` | 本轮结束，campaign 完成 |
 
 ## 备注
 
@@ -38,4 +38,5 @@
 | 2 | 2026-11-30T16:40:29Z | p1 候选分诊：核对 NEXT_OPTIMIZATIONS/PERF_REPORT、当前源码 `文件:行`、bencher 定义与 bench.sh 固定点位 | `perf-report/CANDIDATES-ROUND2.md` | 10 条排序候选（R2-01…R2-10）+ 14 条不建议/无覆盖；每条含税种、bench 点、预期、风险、可测性；p2 起始候选 = R2-01 |
 | 3 | 2026-11-30T17:05:26Z | p2 R2-01：3.14 非 limited `str` compact-ASCII 快路（放宽 `PyASCIIObject` state 位域 cfg 至 3.14 非 free-threaded；`to_str` 快路用 `_PyUnicode_COMPACT_DATA`） | 源码 `pyo3-ffi/src/cpython/unicodeobject.rs`、`src/types/string.rs`；`perf-report/RESULTS-ROUND2.md`；`workflow/ab/base-R2-01.txt`、`workflow/ab/opt-R2-01.txt` | 878 passed；`extract_str_extract_success` 8→6 ns（−25.0%，3/3），对照 ±0.0% → **accept** |
 | 4 | 2026-11-30T18:32:17Z | p2 R2-02：非 limited `PyList::get_item` 字段读（`PyList_GET_SIZE` + `PyList_GET_ITEM` + `to_owned`），越界冷回退原 `PyList_GetItemRef`；同目录对照 + 交替 A/B 交叉验证 | 源码 `src/types/list.rs`；`perf-report/RESULTS-ROUND2.md`；`workflow/ab/base-R2-02.txt`、`opt-R2-02b.txt`、`ctl-R2-02-pristine-optdir.txt`、`ab-R2-02c-{base,opt}.txt` | 878 passed；`list_get_item` 492624→392743 ns（−20.3%，3/3），独立对照 `iter_list` +0.3% → **accept**；机制参照点 +8.9% 记为布局效应 |
-| 5 | 2026-11-30T18:53:27Z | p3 洁净收口：从 `97cc2ba4` 建独立工作树 `../lr-clean-base`，全新 target 目录 `target-lr-clean-base`/`target-lr-clean-opt` 交替 3 对；`compare.py` + 分组几何平均写入 RESULTS；清理工作树 | `perf-report/RESULTS-ROUND2.md` 第 3 节；`workflow/final/base.txt`、`workflow/final/opt.txt` | 18 点 × 3/3；目标 −25.0% / −20.7%；全表几何平均 −1.81%；`iter_list` +13.1% 等三处记为布局效应并交叉验证 |
+| 5 | 2026-11-30T18:53:27Z | p3 洁净收口：从 `97cc2ba4` 建独立工作树 `../lr-clean-base`，全新 target 目录 `target-lr-clean-base`/`target-lr-clean-opt` 交替 3 对；`compare.py` + 分组几何平均写入 RESULTS；清理工作树 | `perf-report/RESULTS-ROUND2.md` 第 5 节；`workflow/final/base.txt`、`workflow/final/opt.txt` | 18 点 × 3/3；目标 −25.0% / −20.7%；全表几何平均 −1.81%；`iter_list` +13.1% 等三处记为布局效应并交叉验证 |
+| 6 | 2026-11-30T18:55:42Z | p4 报告与收尾：补全 RESULTS-ROUND2.md（背景、候选处置、适用面、提交口径），PROGRESS 全部标 done，写 `workflow/campaign-done`，运行门禁 | `perf-report/RESULTS-ROUND2.md`、`PROGRESS.md`、`workflow/campaign-done` | `workflow\round-gate.cmd` → 878 passed, 0 failed, exit 0；campaign 完成 |

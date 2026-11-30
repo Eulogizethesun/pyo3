@@ -1,0 +1,12 @@
+Round 2 campaign complete.
+Completed: 2026-11-30T18:55:12Z
+Branch: longrun/opt2
+Baseline: 97cc2ba4 (p2 start; p0 cargo test --lib -> 878 passed)
+Final source HEAD: 300953fb (p3/p4 commits are record-only)
+Accepted:
+  R2-01 extract_str_extract_success -25.0% (clean A/B: 8 -> 6 ns)
+  R2-02 list_get_item -20.7% (clean A/B: 496943 -> 394284 ns)
+Clean final A/B: workflow/final/{base,opt}.txt, compare.py 18 points x 3/3
+  all-points geometric mean -1.81%; target geometric mean -22.86%
+Report: perf-report/RESULTS-ROUND2.md
+Candidates: perf-report/CANDIDATES-ROUND2.md
