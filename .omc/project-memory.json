@@ -33,7 +33,7 @@
   },
   "build": {
     "buildCommand": "cargo build",
-    "testCommand": "cargo test",
+    "testCommand": "CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q 2>&1 | tail -40",
     "lintCommand": "cargo clippy",
     "devCommand": "cargo run",
     "scripts": {}
@@ -425,6 +425,55 @@
       ]
     }
   },
-  "hotPaths": [],
+  "hotPaths": [
+    {
+      "path": "workflow\\bench.sh",
+      "accessCount": 2,
+      "lastAccessed": 1796054332502,
+      "type": "file"
+    },
+    {
+      "path": "PROMPT.md",
+      "accessCount": 1,
+      "lastAccessed": 1796054198215,
+      "type": "file"
+    },
+    {
+      "path": "PROGRESS.md",
+      "accessCount": 1,
+      "lastAccessed": 1796054198291,
+      "type": "file"
+    },
+    {
+      "path": "PLAN.md",
+      "accessCount": 1,
+      "lastAccessed": 1796054200974,
+      "type": "file"
+    },
+    {
+      "path": "perf-report\\METHODOLOGY.md",
+      "accessCount": 1,
+      "lastAccessed": 1796054203913,
+      "type": "file"
+    },
+    {
+      "path": "workflow\\compare.py",
+      "accessCount": 1,
+      "lastAccessed": 1796054204281,
+      "type": "file"
+    },
+    {
+      "path": "GOAL.md",
+      "accessCount": 1,
+      "lastAccessed": 1796054216822,
+      "type": "file"
+    },
+    {
+      "path": "perf-report\\NEXT_OPTIMIZATIONS.md",
+      "accessCount": 1,
+      "lastAccessed": 1796054226482,
+      "type": "file"
+    }
+  ],
   "userDirectives": []
 }

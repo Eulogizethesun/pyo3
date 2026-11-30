@@ -29,7 +29,7 @@ POINTS=(
 for r in $(seq 1 "$ROUNDS"); do
   for p in "${POINTS[@]}"; do
     set -- $p
-    CARGO_TARGET_DIR="$TGT" cargo bench --offline -q --bench "$1" -- \
+    CARGO_TARGET_DIR="$TGT" cargo bench --offline -q --manifest-path pyo3-benches/Cargo.toml --bench "$1" -- \
       --output-format bencher --sample-size 20 --measurement-time 2 --warm-up-time 1 "$2" \
       2>/dev/null | grep '^test ' | sed "s/^/r$r /" >> "$OUT"
   done
