@@ -1,14 +1,14 @@
 # PROGRESS3
 
 - plan: `PLAN3.md`
-- Updated: 2026-12-01T03:10:00Z
+- Updated: 2026-11-30T19:26:32Z
 
 ## Phases
 
 | Phase | 名称 | Wave | 状态 | 验证结果 | 备注 |
 |---|---|---|---|---|---|
-| p0 | 基线确认 | W0 | pending | | P3_BASE = 当前 HEAD |
-| p1 | 候选判定 | W1 | pending | | R2-03/04/05/09/10 |
+| p0 | 基线确认 | W0 | done | `CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed; 0 failed；`workflow3/baseline/head.txt` 18 点位 × 3 轮 = 54 行；`compare.py` 解析 18 点 × 3/3 | P3_BASE = `2aed844b` |
+| p1 | 候选判定 | W1 | in-progress | | R2-03/04/05/09/10 |
 | p2 | 洁净收口 | W2 | pending | | 独立工作树 + 全新 target |
 | p3 | 收尾 | W3 | pending | | campaign-done3 |
 
@@ -16,9 +16,17 @@
 
 | # | Stage | 状态 | 证据 | Next |
 |---|---|---|---|---|
-| 1 | p0：测试 + 基线 | pending | | p1 |
+| 1 | p0：测试 + 基线 | done | `CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed（含 `pyo3_runtime.PanicException: new panic` 预期输出）；`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow3/baseline/head.txt 1` × 3 次追加 → 54 行（18 点位 × 3 轮），`python workflow/compare.py workflow3/baseline/head.txt workflow3/baseline/head.txt` → 18 点 × 3/3、delta 全 +0.0%；P3_BASE = `2aed844b`（`2aed844b0e27c374a23dd38961993fa5ded7c6e7`） | p1：取 R2-03 |
+| 2 | p1：R2-03 候选判定 | in-progress | | R2-04 |
+
+## 备注
+
+- 基线中位（`workflow3/baseline/head.txt`，ns/iter，每点 3 轮，HEAD `2aed844b`，target `target-lr-base`）：`iter_list` 425145、`list_get_item` 393203、`list_get_item_unchecked` 415430、`iter_dict` 1358107、`dict_get_item` 1852325、`iter_set` 1294112、`set_new` 2456150、`extract_str_extract_success` 6、`extract_int_extract_success` 4、`decimal_via_extract` 71、`extract_bigint_small` 15、`ordered_dunder_methods` 29、`ordered_richcmp` 30、`identify_object_type` 485、`drop_many_objects_multiple_threads` 8069、`tuple_into_pyobject` 52、`tuple_nth` 384、`tuple_nth_back` 386。
+- `workflow/bench.sh` 的点位前缀会顺带命中额外测试：`list_get_item` 命中 `list_get_item_unchecked`，`tuple_nth` 命中 `tuple_nth_back`，故每轮 18 行而非 15 行；与第二轮口径一致。
+- 本轮每次以 `bash workflow/bench.sh ... 1` 单独调用三次，每块都标 `r1`；`compare.py` 按 (bench, 点) 聚合、忽略轮次标签，仍得到每点 3 个样本，中位数口径不变。
 
 ## 轮次日志
 
 | 轮次 | 时间 | 动作 | 产出 | 结果 |
 |---|---|---|---|---|
+| 1 | 2026-11-30T19:26:32Z | p0 基线确认：门禁测试 + `target-lr-base` 三轮基线（每轮 18 点） | `workflow3/baseline/head.txt`（54 行） | 878 passed；基线每点 3 轮（18 点 × 3/3）；P3_BASE = `2aed844b` |
