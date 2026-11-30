@@ -700,7 +700,7 @@ fn err_if_invalid_value<T: PartialEq>(
 /// functions) so that the check fully inlines into the extraction fast path.
 #[cfg(not(any(Py_LIMITED_API, GraalPy, PyPy, Py_GIL_DISABLED)))]
 #[inline(always)]
-unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
+pub(crate) unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
     unsafe {
         let ty = (*obj).ob_type;
         ((*ty).tp_flags & ffi::Py_TPFLAGS_LONG_SUBCLASS) == 0
@@ -714,7 +714,7 @@ unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
 // the FFI check because `tp_flags` is atomic there.
 #[cfg(any(Py_LIMITED_API, GraalPy, PyPy, Py_GIL_DISABLED))]
 #[inline(always)]
-unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
+pub(crate) unsafe fn is_not_indexable(obj: *mut ffi::PyObject) -> bool {
     // `PyIndex_Check` is declared for the limited API (3.8+) and PyPy; for
     // abi3-py37 (limited API below 3.8) it is not available, so conservatively
     // assume the object might be indexable and run the original conversion

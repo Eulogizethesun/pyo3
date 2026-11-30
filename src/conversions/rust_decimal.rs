@@ -64,9 +64,19 @@ impl FromPyObject<'_, '_> for Decimal {
 
     fn extract(obj: Borrowed<'_, '_, PyAny>) -> Result<Self, Self::Error> {
         // use the string representation to not be lossy
-        if let Ok(val) = obj.extract() {
-            Ok(Decimal::new(val, 0))
-        } else {
+        //
+        // Only try the integer fast path when the object can actually be
+        // index-converted: `decimal.Decimal` has no `__index__`, so probing it
+        // would make CPython construct (and pyo3 immediately discard) a
+        // `TypeError` on every successful extraction.
+        let can_be_int = obj.cast::<crate::types::PyInt>().is_ok()
+            || !unsafe { crate::conversions::std::num::is_not_indexable(obj.as_ptr()) };
+        if can_be_int {
+            if let Ok(val) = obj.extract() {
+                return Ok(Decimal::new(val, 0));
+            }
+        }
+        {
             let py_str = &obj.str()?;
             let rs_str = &py_str.to_cow()?;
             Decimal::from_str(rs_str).or_else(|_| {

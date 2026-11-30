@@ -139,6 +139,18 @@ impl<'py> FromPyObject<'_, 'py> for BigInt {
         };
         #[cfg(not(Py_LIMITED_API))]
         {
+            // Fast path: values which fit in a C long long are built directly,
+            // skipping the bit-count + byte-array + sign conversion.
+            let mut overflow: std::ffi::c_int = 0;
+            let value =
+                unsafe { crate::ffi::PyLong_AsLongLongAndOverflow(num.as_ptr(), &mut overflow) };
+            if overflow == 0 {
+                if unsafe { crate::ffi::PyErr_Occurred() }.is_null() {
+                    return Ok(BigInt::from(value));
+                }
+                return Err(PyErr::take(num.py())
+                    .expect("PyLong_AsLongAndOverflow set an error"));
+            }
             let mut buffer = int_to_u32_vec::<true>(&num)?;
             let sign = if buffer.last().copied().is_some_and(|last| last >> 31 != 0) {
                 // BigInt::new takes an unsigned array, so need to convert from two's complement
@@ -188,6 +200,15 @@ impl<'py> FromPyObject<'_, 'py> for BigUint {
         };
         #[cfg(not(Py_LIMITED_API))]
         {
+            // Fast path: non-negative values which fit in a C long long are
+            // built directly. Negative or larger values keep the original
+            // path (and its error semantics).
+            let mut overflow: std::ffi::c_int = 0;
+            let value =
+                unsafe { crate::ffi::PyLong_AsLongLongAndOverflow(num.as_ptr(), &mut overflow) };
+            if overflow == 0 && value >= 0 {
+                return Ok(BigUint::from(value as u64));
+            }
             let buffer = int_to_u32_vec::<false>(&num)?;
             Ok(BigUint::new(buffer))
         }

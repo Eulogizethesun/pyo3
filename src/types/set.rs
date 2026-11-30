@@ -231,11 +231,44 @@ impl<'py> IntoIterator for &Bound<'py, PySet> {
 }
 
 /// PyO3 implementation of an iterator for a Python `set` object.
-pub struct BoundSetIterator<'py>(Bound<'py, PyIterator>);
+///
+/// On CPython without the limited API this walks the set's table directly via
+/// `_PySet_NextEntry` (no Python iterator object is allocated); otherwise it
+/// forwards to a `PyIterator`.
+pub struct BoundSetIterator<'py> {
+    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+    set: Bound<'py, PySet>,
+    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+    pos: ffi::Py_ssize_t,
+    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+    remaining: ffi::Py_ssize_t,
+    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+    used: ffi::Py_ssize_t,
+    #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+    done: bool,
+    #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
+    inner: Bound<'py, PyIterator>,
+}
 
 impl<'py> BoundSetIterator<'py> {
     pub(super) fn new(set: Bound<'py, PySet>) -> Self {
-        Self(PyIterator::from_object(&set).expect("set should always be iterable"))
+        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+        unsafe {
+            let used = ffi::PySet_GET_SIZE(set.as_ptr());
+            Self {
+                set,
+                pos: 0,
+                remaining: used,
+                used,
+                done: false,
+            }
+        }
+        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
+        {
+            Self {
+                inner: PyIterator::from_object(&set).expect("set should always be iterable"),
+            }
+        }
     }
 }
 
@@ -244,9 +277,49 @@ impl<'py> Iterator for BoundSetIterator<'py> {
 
     /// Advances the iterator and returns the next value.
     fn next(&mut self) -> Option<Self::Item> {
-        self.0
-            .next()
-            .map(|result| result.expect("set iteration should be infallible"))
+        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+        {
+            if self.done {
+                return None;
+            }
+            let py = self.set.py();
+            unsafe {
+                // Same guard as CPython's set iterator: the set may not change
+                // size during iteration.
+                let current = ffi::PySet_GET_SIZE(self.set.as_ptr());
+                if current != self.used {
+                    self.used = -1;
+                    self.remaining = 0;
+                    self.done = true;
+                    let err = crate::exceptions::PyRuntimeError::new_err(
+                        "Set changed size during iteration",
+                    );
+                    Err::<Bound<'py, PyAny>, _>(err)
+                        .expect("set iteration should be infallible");
+                }
+                let mut key: *mut ffi::PyObject = std::ptr::null_mut();
+                let mut hash: ffi::Py_hash_t = 0;
+                if ffi::_PySet_NextEntry(
+                    self.set.as_ptr(),
+                    &mut self.pos,
+                    &mut key,
+                    &mut hash,
+                ) == 0
+                {
+                    self.done = true;
+                    self.remaining = 0;
+                    return None;
+                }
+                self.remaining -= 1;
+                return Some(key.assume_borrowed_unchecked(py).to_owned());
+            }
+        }
+        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
+        {
+            self.inner
+                .next()
+                .map(|result| result.expect("set iteration should be infallible"))
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -265,7 +338,14 @@ impl<'py> Iterator for BoundSetIterator<'py> {
 
 impl ExactSizeIterator for BoundSetIterator<'_> {
     fn len(&self) -> usize {
-        self.0.size_hint().0
+        #[cfg(all(not(Py_LIMITED_API), not(any(PyPy, GraalPy)), not(Py_GIL_DISABLED)))]
+        {
+            self.remaining.max(0) as usize
+        }
+        #[cfg(any(Py_LIMITED_API, PyPy, GraalPy, Py_GIL_DISABLED))]
+        {
+            self.inner.size_hint().0
+        }
     }
 }
 
