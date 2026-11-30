@@ -1,7 +1,7 @@
 # PROGRESS3
 
 - plan: `PLAN3.md`
-- Updated: 2026-11-30T21:12:22Z
+- Updated: 2026-11-30T21:49:49Z
 
 ## Phases
 
@@ -20,7 +20,8 @@
 | 2 | p1：R2-03 候选判定 | done | 实现（`PyList` 预收集 + 一次 `PySet_New`）后：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 879 passed；A/B `workflow/ab3/base-R2-03.txt` / `opt-R2-03.txt` 各 54 行（18 点 × 3 轮），`python workflow/compare.py ...` → `set_new` 2463038 → 2899572 ns（**+17.7%**），同文件对照 `iter_set` −1.6%（±3% 内）；门槛未达 → REJECT，已 `git checkout -- src/types/set.rs` 回退；详见 `perf-report/RESULTS-ROUND3.md` | p1：取 R2-04 |
 | 3 | p1：R2-04 候选判定 | done | 实现（`try_attach` 在单次 TLS 访问内读计数并自增，命中直接返回 `Assumed`）后：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed；A/B `workflow/ab3/base-R2-04.txt` vs `opt-R2-04.txt` / `opt-R2-04b.txt` 各 54 行 → 首测 +2.2%、重测 −5.2%；同目录对照 `ctl-R2-04-pristine-optdir.txt` vs `opt-R2-04b.txt` → **−4.9%**（低于 ≥5% 门槛），无关点位漂移 `list_get_item_unchecked` −13.3%、`tuple_nth_back` +16.7%；机制上目标 bench 忙等循环每轮 attach 计数为 0（`src/marker.rs:414-415` guard 即析构），快路未触发 → REJECT，已 `git checkout -- src/internal/state.rs` 回退；详见 `perf-report/RESULTS-ROUND3.md` | p1：取 R2-05 |
 | 4 | p1：R2-05 候选判定 | done | 实现（`static POOL: ReferencePool` 去 `OnceLock`；`pending_count` 提出为独立 `#[repr(align(64))]` 静态量）后：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed；A/B `workflow/ab3/base-R2-05.txt` / `opt-R2-05.txt` 各 54 行（18 点 × 3 轮），`python workflow/compare.py ...` → 目标点 `drop_many_objects_multiple_threads` 7500 → 7643 ns（**+1.9%**，原始采样 7488/7500/8236 vs 7578/8185/7643，分布重叠）；全表无关点布局漂移 `list_get_item_unchecked` −13.3%、`tuple_nth_back` +14.9%、`tuple_nth` +11.5%；`bench_py` 无同文件独立对照点。未达 ≥5% → REJECT，已 `git checkout -- src/internal/state.rs` 回退，补丁快照 `workflow/ab3/patch-R2-05.diff`；详见 `perf-report/RESULTS-ROUND3.md` | p1：取 R2-09 |
-| 5 | p1：R2-09 候选判定 | in-progress | | R2-09 |
+| 5 | p1：R2-09 候选判定 | done | 实现（`BoundTupleIterator::nth`/`nth_back` 去掉冗余 `min(tuple.len())`，`index + n` 改 `checked_add`，补 `usize::MAX` 溢出断言）后：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → 878 passed；A/B `workflow/ab3/base-R2-09.txt` / `opt-R2-09.txt` 各 54 行（18 点 × 3 轮），`python workflow/compare.py ...` → `tuple_nth` 383 → 412 ns（**+7.6%**）、`tuple_nth_back` 383 → 398 ns（+3.9%）；同目录纯净对照 `ctl-R2-09-pristine-optdir.txt`（回退后同 `target-lr-opt` 再测）→ 383 → 412（**+7.6%**）、387 → 398（+2.8%），同 bench 文件对照 `tuple_into_pyobject` ±1.9%，其余点 ≤±3.6%；目标点未改善反而回归 → REJECT，已 `git checkout -- src/types/tuple.rs` 回退，补丁快照 `workflow/ab3/patch-R2-09.diff`；详见 `perf-report/RESULTS-ROUND3.md` | p1：取 R2-10 |
+| 6 | p1：R2-10 候选判定 | in-progress | | R2-10 |
 
 ## 备注
 
@@ -30,6 +31,7 @@
 - R2-03 原始数据在本地 `workflow/ab3/`（不提交）。目标点 `set_new` 三次采样 2.90/2.89/2.90 ms 稳定回归；同文件对照 `iter_set` ±1.6%，排除布局漂移。
 - R2-04 原始数据与补丁快照在 `workflow/ab3/`（不提交）：`base-R2-04.txt`、`opt-R2-04.txt`（首测，含 11.9 µs 离群干扰）、`opt-R2-04b.txt`（重测）、`ctl-R2-04-pristine-optdir.txt`（同目录纯净对照）、`patch-R2-04.diff`。补丁二进制两次 3 轮中位 8126 vs 7537（7.2% 摆动）与效应量同阶；同目录对照 −4.9% 未过门槛。源码已回退，当前树干净。
 - R2-05 原始数据与补丁快照在 `workflow/ab3/`（不提交）：`base-R2-05.txt`、`opt-R2-05.txt`（各 54 行 = 18 点 × 3 轮）、`patch-R2-05.diff`。目标点 `drop_many_objects_multiple_threads` 中位 7500 → 7643 ns（+1.9%），原始采样两组重叠；实现态 878 passed。源码已回退，`git status --short -- src/` 为空。
+- R2-09 原始数据与补丁快照在 `workflow/ab3/`（不提交）：`base-R2-09.txt`、`opt-R2-09.txt`、`ctl-R2-09-pristine-optdir.txt`（各 54 行 = 18 点 × 3 轮）、`patch-R2-09.diff`。目标点 `tuple_nth` 383 → 412 ns（+7.6%）、`tuple_nth_back` 383 → 398 ns（+3.9%）；同目录纯净对照 383 → 412（+7.6%）、387 → 398（+2.8%），排除布局归因；同一源码 target 目录切换不改变结论。实现态 878 passed。源码已回退，`git status --short -- src/` 为空。
 
 ## 轮次日志
 
@@ -39,3 +41,4 @@
 | 2 | 2026-11-30T19:52:38Z | p1 R2-03：精确 size_hint 走 `PyList` 预收集 + 一次 `PySet_New`；测试后 3 轮 A/B | `workflow/ab3/base-R2-03.txt`、`workflow/ab3/opt-R2-03.txt`；`perf-report/RESULTS-ROUND3.md` | `set_new` +17.7%（回归）→ REJECT，源码已回退；879 passed（实现态） |
 | 3 | 2026-11-30T20:43:34Z | p1 R2-04：`try_attach` 单次 TLS 访问内读计数+自增；测试 + 首测（含外部干扰）+ 重测 + 同目录纯净对照 | `workflow/ab3/base-R2-04.txt`、`opt-R2-04.txt`、`opt-R2-04b.txt`、`ctl-R2-04-pristine-optdir.txt`、`patch-R2-04.diff`；`perf-report/RESULTS-ROUND3.md` | 协议 −5.2% / 同目录对照 −4.9%，快路未被目标 bench 触发且无关点漂移 ±13~17% → REJECT，源码已回退；878 passed（实现态） |
 | 4 | 2026-11-30T21:12:22Z | p1 R2-05：`POOL` 去 `OnceLock` 改直接 static；`pending_count` 提为独立 `#[repr(align(64))]` 原子；测试后 3 轮 A/B | `workflow/ab3/base-R2-05.txt`、`workflow/ab3/opt-R2-05.txt`、`patch-R2-05.diff`；`perf-report/RESULTS-ROUND3.md` | 目标点 +1.9%（未达 ≥5%）；无关点布局漂移 −13.3%~+14.9% → REJECT，源码已回退；878 passed（实现态） |
+| 5 | 2026-11-30T21:49:49Z | p1 R2-09：`nth`/`nth_back` 去冗余 `min(tuple.len())`、`index+n` 改 `checked_add`、补溢出断言；测试后 3 轮 A/B + 同目录纯净对照 3 轮 | `workflow/ab3/base-R2-09.txt`、`opt-R2-09.txt`、`ctl-R2-09-pristine-optdir.txt`、`patch-R2-09.diff`；`perf-report/RESULTS-ROUND3.md` | `tuple_nth` +7.6%（同目录对照同向）、`tuple_nth_back` +2.8~3.9% → REJECT（回归），源码已回退；878 passed（实现态） |

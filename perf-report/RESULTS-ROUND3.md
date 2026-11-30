@@ -77,6 +77,29 @@
 - **机制分析（测量为准，原因为推算）**：两条改动路径在目标 bench 中确实被命中——worker 线程 detached drop 每 64 个 flush 一次（5 线程 × 200 个 ≈ 15 次 flush/轮，更新 `pending_count` 与 mutex），主线程忙等循环每轮 `Python::attach` 都会进 `drop_deferred_references` 读取池计数。但效应量受限于：(1) 忙等循环在 ~7.5 µs 窗口内只执行约 10~25 次，每次省一次 `OnceLock`加载/分支仅 ns 级；(2) 每轮仅约 15 次 flush，false-sharing 窗口极短；(3) 窗口耗时主要由 `PyGILState_Ensure`、线程唤醒与 barrier 同步主导。故收益必然远低于 5%，与测量一致。
 - **适用面**：只有「大量线程持续 detached drop、频繁 flush 全局池，且同时有热 attach/drain 循环」的负载才可能体现；本 campaign 的 bench 粒度下不可观测，不纳入。
 
+### R2-09 tuple 迭代器 `nth`/`nth_back` 去掉每步 `min(tuple.len())` —— REJECT（回归）
+
+- **目标点**：`tuple_nth`、`tuple_nth_back`（`bench_tuple`，50 元组，每轮 50 次 `list.iter().nth(i)` / `.nth_back(i)`）
+- **实现**：`src/types/tuple.rs:392-404`、`448-460`（`BoundTupleIterator`，stable 分支）。元组不可变，`self.length` 在构造时取自 `tuple.len()`、之后只被 `next_back` 减小，故 `self.length.min(self.tuple.len())` 恒等于 `self.length`，改为直接使用 `self.length`；同时把 `self.index + n` 改为 `self.index.checked_add(n)?`，消除巨大 `n` 的回绕（`nth_back` 原实现回绕后可走到 `length - n - 1` 下溢，属潜在不安全）。在两处既有测试中补了 `next()` 后 `nth/nth_back(usize::MAX)` 返回 `None` 的断言（不新增测试函数）。
+- **测试**：实现态 `CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` → **878 passed, 0 failed**。之后已 `git checkout -- src/types/tuple.rs` 回退，补丁快照保存于 `workflow/ab3/patch-R2-09.diff`（不提交）。
+- **A/B 命令**：
+  - base：`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow/ab3/base-R2-09.txt 1` ×3
+  - opt：`bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab3/opt-R2-09.txt 1` ×3
+  - 同目录对照：回退源码后 `bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab3/ctl-R2-09-pristine-optdir.txt 1` ×3
+  - 对比：`python workflow/compare.py base-R2-09.txt opt-R2-09.txt`；`... ctl-R2-09-pristine-optdir.txt opt-R2-09.txt`
+- **中位数（ns/iter，3/3）**：
+
+| 对比 | `tuple_nth` base | `tuple_nth` opt | delta | `tuple_nth_back` base | `tuple_nth_back` opt | delta |
+|---|---:|---:|---:|---:|---:|---:|
+| 协议 A/B：`target-lr-base` vs `target-lr-opt` | 383 | 412 | **+7.6%** | 383 | 398 | +3.9% |
+| 同目录对照：纯净 vs 补丁（均在 `target-lr-opt`） | 383 | 412 | **+7.6%** | 387 | 398 | +2.8% |
+
+  原始采样——base：`tuple_nth` 382/383/384、`tuple_nth_back` 382/383/386；opt：411/412/417、392/398/399；纯净对照：383/384/383、384/391/387。目标点三个样本紧致且与对照组分离。
+- **布局对照（同 bench 文件独立对照）**：`bench_tuple` 内 `tuple_into_pyobject` 在协议 A/B 为 +1.9%，其余 15 个点位在两组对比中均在 ±3.6% 内（`drop_many_objects_multiple_threads` 协议 A/B −3.6% 属 `bench_py` 外部点，与本候选无关）。同文件对照在 ±3% 内，可排除构建布局漂移；目标点回归是补丁本身造成的。
+- **判定**：REJECT。目标点未改善反而回归（`tuple_nth` +7.6% 超出 ±3% 对照口径，`tuple_nth_back` +2.8% 落在噪声内），已回退源码。
+- **机制分析（测量为准，原因部分为推测）**：候选预期省掉一次 `PyTuple_GET_SIZE`（即 `ob_size` 字段读取），但实测反而多出约 0.58 ns/次（50 次/轮）。可能来源：(1) `checked_add` 引入进位分支与 `?` 早返回，在 `nth` 热路径上比一次 L1 命中的字段读取更贵；(2) 被改函数内联进 benchmark 闭包后改变了代码对齐/宏融合。两种因素本组测量无法区分；无论何者，均无正向收益。
+- **适用面**：该路径在「超大 `n` 触发回绕」时修复了潜在下溢，但正常 `nth/nth_back` 无性能收益；若后续仅出于安全重做，应单独以正确性目标评估，不计入性能候选。
+
 ## 洁净收口
 
 （待 p2）
@@ -88,5 +111,5 @@
 | R2-03 | `set_new` | +17.7% | REJECT（回归） |
 | R2-04 | `drop_many_objects_multiple_threads` | −5.2%（协议）/ −4.9%（同目录对照） | REJECT（低于门槛 + 快路未触发 + 布局漂移） |
 | R2-05 | `drop_many_objects_multiple_threads` | +1.9% | REJECT（低于门槛 + 布局漂移） |
-| R2-09 | `tuple_nth` / `tuple_nth_back` | — | 待判定 |
+| R2-09 | `tuple_nth` / `tuple_nth_back` | `tuple_nth` +7.6%、`tuple_nth_back` +2.8~3.9%（同目录对照同向） | REJECT（回归） |
 | R2-10 | `drop_many_objects_multiple_threads` | — | 待判定 |
