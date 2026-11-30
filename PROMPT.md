@@ -11,9 +11,10 @@
 - **禁止 `git push`、改 remote、访问 GitHub、开 MR**；只允许本地 commit。
 - 不改 `PLAN.md`；不改 `perf-report/PERF_REPORT.md`、`METHODOLOGY.md`、`NEXT_OPTIMIZATIONS.md`；只新增 `CANDIDATES-ROUND2.md`、`RESULTS-ROUND2.md`。
 - 所有 cargo 命令加 `--offline`；基准必须用 `workflow/bench.sh`（已用 `--manifest-path pyo3-benches/Cargo.toml`；`pyo3-benches` 是独立包）。
-- **长命令必须前台执行**：Bash 工具显式设置 `timeout`（例如 600000ms），**不要用后台运行**——会话结束会杀掉后台进程，基准会半途截断。基准按「每次 1 轮、追加到同一文件」分三次调用：`bash workflow/bench.sh <TGT> <OUT> 1`（重复 3 次）。
+- **长命令必须前台执行**：Bash 工具显式设置 `timeout`（例如 600000ms；cargo test 同理），**不要用后台运行**——会话结束会杀掉后台进程，基准会半途截断。基准按「每次 1 轮、追加到同一文件」分三次调用：`bash workflow/bench.sh <TGT> <OUT> 1`（重复 3 次）。
 - 不使用共享 target 目录；目标目录在仓库外（见 PLAN）。
 - 不许改 bench 定义、不许跳过测试、不许用睡眠代替断言。
+- 提交时只 `git add` 明确文件（源码 / `PROGRESS.md` / `perf-report/*ROUND2*`）；不要提交 `.omc/`、`workflow/baseline/`、`workflow/ab/`、`workflow/final/`。
 
 ## 当前 phase 的动作
 
