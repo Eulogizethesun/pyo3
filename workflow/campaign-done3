@@ -1,0 +1,15 @@
+Round 3 campaign complete.
+Completed: 2026-11-30T22:38:16Z
+Branch: longrun/opt2
+Baseline: 2aed844b (P3_BASE; p0 cargo test --lib -> 878 passed)
+Final source HEAD: 1e1c132d (p3 commits are record-only; src/ identical to 2aed844b)
+Accepted (0 accepted):
+  none — R2-03/R2-04/R2-05/R2-09/R2-10 all REJECTED
+    R2-03 set_new +17.7% (regression)
+    R2-04 drop_many_objects_multiple_threads -5.2%/-4.9% (below gate, fast path not exercised)
+    R2-05 drop_many_objects_multiple_threads +1.9% (below gate)
+    R2-09 tuple_nth +7.6% / tuple_nth_back +2.8~3.9% (regression)
+    R2-10 drop_many_objects_multiple_threads +1.0% (below gate)
+Clean final A/B: workflow/final3/{base,opt}.txt, compare.py 18 points x 3/3
+  null control (identical sources): all-points geometric mean +0.89%; no >=5% improvement
+Report: perf-report/RESULTS-ROUND3.md

@@ -1,10 +1,20 @@
 # Round 3 结果（候选判定与洁净收口）
 
+> 状态：p0–p3 完成。5 个候选（R2-03/04/05/09/10）全部 REJECT，本轮**无接受项**；洁净收口是同源空对照（全表 18 点几何平均 +0.89%，无 ≥5% 改善点）。
+
 - 方案：`PLAN3.md`；入口：`PROMPT3.md`
 - 基线：`P3_BASE = 2aed844b`（p0）；每轮 A/B 的 base 为当轮 patch 前的 HEAD
 - 测量口径：`workflow/bench.sh`（每次 1 轮，重复 3 次追加同一文件）、`workflow/compare.py`、3 轮中位数
 - 判定门槛：目标点改善 ≥5%，同 bench 文件独立对照点 ±3%；亚 5% 视为噪声
 - 原始数据保留在本地 `workflow/ab3/`（不提交）
+
+## 0. 背景与目标
+
+- 起点：第二轮（`perf-report/RESULTS-ROUND2.md`）接受了 R2-01、R2-02，其余候选保留在 `perf-report/CANDIDATES-ROUND2.md`。本轮只判定剩余清单中的 5 个实现型候选：R2-03、R2-04、R2-05、R2-09、R2-10；已完成负结果（`call_method` vectorcall、伪不朽等）不重做。
+- 完成定义：`CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q` 通过；本文件含「背景 / 逐候选 A/B / 洁净收口最终表 / 接受与拒绝结论 / 适用面 / 复现」；`workflow/campaign-done3` 存在且 `workflow\gate3.cmd` 退出 0。
+- 执行协议（`PLAN3.md`）：一轮一个候选，顺序 R2-03 → R2-04 → R2-05 → R2-09 → R2-10；每个候选做「最小实现 → 定向/全量测试 → 与 HEAD 三轮 A/B」；接受门槛为目标点中位数改善 ≥5% 且同 bench 文件独立对照点在 ±3% 内，亚 5 ns 或 <5% 视为噪声；不达标立即 `git checkout --` 回退并记录负结果。
+- 本轮结果：5/5 候选全部 REJECT（1 个回归、3 个低于门槛、1 个回归且带安全修复），源码无净改动——`git diff --stat 2aed844b HEAD -- src/ pyo3-ffi/ pyo3-benches/` 为空；洁净收口因此是一次**空对照**，用于量化构建布局本底。
+- 约束遵守：全程仅本地 commit，未 push、未改 remote、未访问 GitHub、未开 MR；未改 `PLAN3.md`、`PROMPT3.md`、`perf-report/PERF_REPORT.md`、`METHODOLOGY.md`、`NEXT_OPTIMIZATIONS.md`、`RESULTS-ROUND2.md`、`CANDIDATES-ROUND2.md`，只新增本文件；所有 cargo 命令带 `--offline`，bench 一律经 `workflow/bench.sh`。
 
 ## 候选判定
 
@@ -192,3 +202,49 @@ git worktree remove ../lr-clean-base3
 | R2-05 | `drop_many_objects_multiple_threads` | +1.9% | REJECT（低于门槛 + 布局漂移） |
 | R2-09 | `tuple_nth` / `tuple_nth_back` | `tuple_nth` +7.6%、`tuple_nth_back` +2.8~3.9%（同目录对照同向） | REJECT（回归） |
 | R2-10 | `drop_many_objects_multiple_threads` | +1.0% | REJECT（低于门槛） |
+
+## 适用面汇总
+
+本轮**无接受项**，源码与 `P3_BASE`（`2aed844b`）逐字一致，因此不改变任何构建配置或运行时路径；abi3 / limited API / free-threaded / PyPy / GraalPy 的适用性与第二轮保持一致，无新增收益也无新增回归风险。以下为各候选若日后重做的适用条件（均在本轮 bench 粒度下不可观测或为负）：
+
+| 候选 | 潜在适用面 | 本轮不纳入的原因 |
+|---|---|---|
+| R2-03 | 元素转换开销高、规模中等的 `PySet` 构造 | 本 bench 为整数/借用对象，`PyList` 预收集 + `PySet_New` 反而 +17.7% |
+| R2-04 | 同一线程嵌套 `attach` 省一次 TLS 读写 | 目标 bench 忙等循环每轮计数为 0，快路未触发；同目录对照 −4.9% 低于门槛 |
+| R2-05 | 多线程持续 detached drop + 热 attach/drain 并发 | 目标点 +1.9%，窗口由 GIL/线程同步主导，效应不可观测 |
+| R2-09 | 无性能适用面；仅超大 `n` 回绕的安全性修复 | 正常 `nth/nth_back` 无收益且 `tuple_nth` 回归 +7.6%；如需安全修复应单独以正确性目标评估 |
+| R2-10 | 全局池锁竞争激烈时降低 flush 频率 | 目标点 +1.0%，每线程每轮 flush 次数太少，不可观测 |
+
+## 复现
+
+```bash
+# p0：基线测试 + 基线三轮（每轮 18 点）
+CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow3/baseline/head.txt 1   # ×3
+
+# p1：每个候选（以 R2-03 为例；其余把 <id> 换成 R2-04/R2-05/R2-09/R2-10）
+# 1) 基线三轮
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-base workflow/ab3/base-<id>.txt 1   # ×3
+# 2) 最小实现后：定向 + 全量测试
+CARGO_TARGET_DIR=C:/myprogram/code/py03/target-longrun-gate cargo test --lib --offline -q
+# 3) 优化树三轮 + 对比
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab3/opt-<id>.txt 1     # ×3
+python workflow/compare.py workflow/ab3/base-<id>.txt workflow/ab3/opt-<id>.txt
+# 4) 未达标则回退（补丁快照存 workflow/ab3/patch-<id>.diff）
+git checkout -- <改动文件>
+
+# 同目录纯净对照（R2-04 / R2-09）：回退后用同一 target-lr-opt 再测三轮
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr-opt workflow/ab3/ctl-<id>-pristine-optdir.txt 1   # ×3
+python workflow/compare.py workflow/ab3/ctl-<id>-pristine-optdir.txt workflow/ab3/opt-<id>.txt
+
+# p2：洁净收口（独立工作树 @ P3_BASE + 全新 target，交替 3 轮）
+git worktree add ../lr-clean-base3 2aed844b
+(cd ../lr-clean-base3 && bash workflow/bench.sh C:/myprogram/code/py03/target-lr3-clean-base \
+   C:/myprogram/code/py03/longrun-opt/workflow/final3/base.txt 1)      # ×3
+bash workflow/bench.sh C:/myprogram/code/py03/target-lr3-clean-opt workflow/final3/opt.txt 1   # ×3
+python workflow/compare.py workflow/final3/base.txt workflow/final3/opt.txt
+git worktree remove ../lr-clean-base3
+
+# p3：门禁（测试绿 + campaign-done3）
+workflow\gate3.cmd
+```
