@@ -35,6 +35,16 @@ pub unsafe fn PyBytes_AS_STRING(op: *mut PyObject) -> *const c_char {
     return crate::PyBytes_AsString(op);
 }
 
+/// `PyBytes_GET_SIZE` from CPython: `Py_SIZE(op)` of the bytes object.
+#[cfg(not(Py_LIMITED_API))]
+#[inline]
+pub unsafe fn PyBytes_GET_SIZE(op: *mut PyObject) -> Py_ssize_t {
+    #[cfg(not(any(PyPy, GraalPy)))]
+    return (*op.cast::<PyBytesObject>()).ob_base.ob_size;
+    #[cfg(any(PyPy, GraalPy))]
+    return crate::PyBytes_Size(op);
+}
+
 #[cfg(Py_3_15)]
 opaque_struct!(pub PyBytesWriter);
 
